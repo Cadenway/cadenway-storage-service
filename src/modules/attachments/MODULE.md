@@ -14,19 +14,20 @@ and OVH Object Storage stores bytes in production.
 
 ## Owned tables
 
-| Table                               | Purpose                                                          |
-| ----------------------------------- | ---------------------------------------------------------------- |
-| `attachments`                       | Reservation and verified metadata, including `scan_status`       |
-| `attachment_candidates`             | Staging, candidate election, and durable object cleanup          |
-| `attachment_reconciliation_cursors` | System-owned cursor and lease for physical object reconciliation |
-| `attachment_task_tombstones`        | Task key locks, permanent purge records, and pending cleanup     |
-| `attachment_upload_claims`          | Active signing lease and encrypted response for 24-hour replay   |
-| `intake_attachments`                | Anonymous reservations and immutable Task decisions              |
-| `intake_attachment_candidates`      | Opaque staging and immutable candidates awaiting decisions       |
-| `intake_attachment_upload_claims`   | Active signing lease and encrypted response for intake replay    |
-| `storage_byte_entitlements`         | Latest Billing version and effective byte ceiling per tenant     |
+| Table                                        | Purpose                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------ |
+| `attachments`                                | Reservation and verified metadata, including `scan_status`               |
+| `attachment_candidates`                      | Staging, candidate election, and durable object cleanup                  |
+| `attachment_reconciliation_cursors`          | System-owned cursor and lease for physical object reconciliation         |
+| `attachment_task_tombstones`                 | Task key locks, permanent purge records, and pending cleanup             |
+| `attachment_upload_claims`                   | Active signing lease and encrypted response for 24-hour replay           |
+| `intake_attachments`                         | Anonymous reservations and immutable Task decisions                      |
+| `intake_attachment_candidates`               | Opaque staging and immutable candidates awaiting decisions               |
+| `intake_attachment_upload_claims`            | Active signing lease and encrypted response for intake replay            |
+| `storage_byte_entitlements`                  | Latest Billing version and effective byte ceiling per tenant             |
+| `storage_entitlement_reconciliation_cursors` | System-owned cursor, retries and lease of the entitlement reconciliation |
 
-The attachment tables use forced organization isolation. The reconciliation cursor uses a forced
+The attachment tables use forced organization isolation. The two reconciliation cursors use a forced
 system-only policy.
 
 ## API
@@ -140,23 +141,34 @@ issuer `storage-service` with its own `system` actor and the organization claim
   page of 100, on the primary key of `storage_byte_entitlements` and skip scans of the primary keys
   of `attachments` and `intake_attachments` (one index probe per organization). An organization
   without any row has no usage to admit against; its first upload makes it visible to the next pass.
-- **A run.** It first retries the organizations that failed in the previous runs (at most 100 kept,
-  each for three runs, then left to the next pass of the cursor), then moves the cursor on from
-  where the previous run of the process stopped, wrapping after the last organization; 200
-  organizations at most. For each it asks Billing outside any transaction (2 s timeout), then applies
-  the snapshot through `ApplyStorageEntitlement`, under the tenant storage quota lock with the same
-  classifier as the event: only a strictly newer version changes the projection, and an organization
-  without a projection gets its first one. The cursor moves past an organization only once the run is
-  done with it. The cursor and the retries live in the process; a restart starts from the first
-  organization, which only repeats harmless reads.
-- **Deadline.** A run takes no new organization after 240 s, well inside the expiry; the same
-  signal aborts the Billing call in flight, and the interrupted organization is the first one the
-  next run visits.
-- **Failures.** An organization Billing confirms nothing for (refused, unavailable, an answer
-  outside the contract) or whose application fails is passed over, logged at `warn` by id only, and
-  retried; so is one whose snapshot conflicts with the projection or lowers it outside a Free
-  return (reported, not retried). While Billing is down, the circuit breaker of the internal client
-  fails the calls fast and the run passes the organizations over; they are reached again.
+- **State.** The cursor and the retries live in the singleton row of
+  `storage_entitlement_reconciliation_cursors` (`migrations/0010_entitlement_reconciliation_cursor.sql`,
+  forced system-only policy, as `attachment_reconciliation_cursors`): a run claims it with a 300 s
+  lease (`insert … on conflict do update` only when no live lease holds it), saves it after every
+  organization by compare-and-set on its lease, and releases it at the end. A run that finds it held
+  does nothing; a worker that stops without releasing it leaves it to the next one once the lease
+  ends, which resumes after the last organization saved; a write under a lost lease changes nothing
+  and stops that run.
+- **A run.** It first retries at most 20 failed organizations (a tenth of its budget), from the head
+  of the list; one that fails again goes to the back, for three runs in all, then waits for the next
+  pass of the cursor; at most 100 are kept. It then moves the cursor on, wrapping after the last
+  organization; 200 organizations at most. For each it asks Billing outside any transaction, then
+  applies the snapshot through `ApplyStorageEntitlement`, under the tenant storage quota lock with the
+  same classifier as the event: only a strictly newer version changes the projection, and an
+  organization without a projection gets its first one. The cursor moves past an organization only
+  once the run is done with it.
+- **Deadline.** A run takes no new organization after 240 s, well inside the expiry; the same signal
+  reaches the Billing call in flight, whose per-call timeout (2 s) the internal client enforces.
+- **Billing's answers.** The reconciliation has its own internal client and circuit breaker. A `503`
+  whose problem code is `billing.*` (`billing.unavailable`: Billing cannot establish that
+  organization's state) is relayed to that client as a `409`, so an answer about one organization
+  never opens the breaker nor is retried; a stall, a lost connection or another server error still
+  counts, and while Billing is down the open breaker fails the calls fast and the run passes the
+  organizations over. An organization Billing confirms nothing for, or whose application fails, is
+  logged at `warn` by id only and retried; so is one whose snapshot conflicts with the projection
+  or lowers it outside a Free return (reported, not retried). **Billing refusing Storage's own
+  token** (`upstream.unauthorized`) stops the run at once, without moving the cursor, and logs one
+  `error` with that code and the service only (never a token nor a body).
 
 `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` (default `false`, in `.env.example` and
 `deploy/compose.yaml`) schedules it; it then requires `BILLING_SERVICE_URL`
@@ -166,8 +178,8 @@ persisted schedule at start-up (`JobScheduler.unschedule`, key `ten-minutes`), s
 enqueued and no worker takes one; the kit offers no removal of the runs already queued, which wait
 until their retention ends, or run once, harmlessly, when the switch is on again. **Before enabling
 it**, cadenway-ops provisions both settings and billing-service trusts the public half of that key
-for the issuer `storage-service`; until then Billing refuses the token and every organization is
-passed over.
+for the issuer `storage-service`; until then Billing refuses the token and each run stops at once
+with its `error`.
 
 ## Invariants
 

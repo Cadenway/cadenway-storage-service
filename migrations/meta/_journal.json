@@ -71,6 +71,13 @@
       "when": 1795423583230,
       "tag": "0009_outbox_leases",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796167935998,
+      "tag": "0010_entitlement_reconciliation_cursor",
+      "breakpoints": true
     }
   ]
 }

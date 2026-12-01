@@ -34,6 +34,8 @@ const outcome = {
   failedOrganizationIds: [],
   anomalousOrganizationIds: [],
   interrupted: false,
+  contended: false,
+  unauthorized: false,
 };
 
 describe('ReconcileStorageEntitlementsHandler', () => {

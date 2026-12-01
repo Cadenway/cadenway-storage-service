@@ -18,5 +18,11 @@ export interface ReconcileStorageEntitlementsOutput {
 
   /** Whether the run stopped on its signal (the deadline or a cancellation) before its budget. */
   readonly interrupted: boolean;
+
+  /** Whether another worker held the state, so this run did nothing, or took it over meanwhile. */
+  readonly contended: boolean;
+
+  /** Whether Billing refused Storage's token, which stopped the run at once. */
+  readonly unauthorized: boolean;
   // #endregion
 }

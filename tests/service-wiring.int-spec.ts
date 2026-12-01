@@ -65,6 +65,7 @@ import {
   DrizzleIntakeAttachmentReconciliation,
 } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-attachment-reconciliation.repository.js';
 import { DrizzleAttachmentTransaction } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-attachment-transaction.repository.js';
+import { DrizzleEntitlementReconciliationCursor } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-entitlement-reconciliation-cursor.repository.js';
 import { DrizzleExpiredUploadReceipts } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-expired-upload-receipts.repository.js';
 import { DrizzleIntakeAttachmentTransaction } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-intake-attachment-transaction.repository.js';
 import { DrizzleBillingAttachmentUsageReader } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/billing/drizzle-billing-attachment-usage.repository.js';
@@ -137,6 +138,7 @@ const attachmentTables = [
   'intake_attachment_upload_claims',
   'intake_attachments',
   'storage_byte_entitlements',
+  'storage_entitlement_reconciliation_cursors',
 ] as const;
 
 const profileTables = [
@@ -153,7 +155,7 @@ const serviceTables = [
   ...profileTables,
   'upload_transfer_uses',
 ].sort();
-const appliedMigrations = 10;
+const appliedMigrations = 11;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -564,11 +566,13 @@ describe('storage-service wiring', () => {
           policyname:
             tablename === 'attachment_reconciliation_cursors'
               ? 'attachment_reconciliation_system_access'
-              : tablename === 'profile_media_cursors'
-                ? 'profile_media_cursors_system_access'
-                : tablename === 'upload_transfer_uses'
-                  ? 'upload_transfer_uses_system_only'
-                  : `${tablename}_organization_isolation`,
+              : tablename === 'storage_entitlement_reconciliation_cursors'
+                ? 'storage_entitlement_reconciliation_system_access'
+                : tablename === 'profile_media_cursors'
+                  ? 'profile_media_cursors_system_access'
+                  : tablename === 'upload_transfer_uses'
+                    ? 'upload_transfer_uses_system_only'
+                    : `${tablename}_organization_isolation`,
         })),
     );
   });
@@ -1055,7 +1059,11 @@ describe('storage-service wiring', () => {
       );
       expect(counts).toEqual(
         attachmentTables.map((table) =>
-          organizationId === atelierNordId && table !== 'attachment_reconciliation_cursors' ? 1 : 0,
+          organizationId === atelierNordId &&
+          table !== 'attachment_reconciliation_cursors' &&
+          table !== 'storage_entitlement_reconciliation_cursors'
+            ? 1
+            : 0,
         ),
       );
     }
@@ -2944,6 +2952,36 @@ describe('storage-service wiring', () => {
     );
   }, 30_000);
 
+  it('lets a second worker resume the reconciliation state once the first one stopped without releasing it', async () => {
+    const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+    await system.run(({ db }) =>
+      db.execute(sql`delete from storage_entitlement_reconciliation_cursors`),
+    );
+    const first = new DrizzleEntitlementReconciliationCursor(system, 1);
+    const second = new DrizzleEntitlementReconciliationCursor(system, 1);
+    const [atelier = '', lumen = ''] = [randomUUID(), randomUUID()].sort();
+
+    const held = await first.acquire();
+    expect(held?.state).toEqual({ after: null, retries: [] });
+    const partial = { after: atelier, retries: [{ organizationId: lumen, runsLeft: 2 }] };
+    await expect(first.advance(held?.id ?? '', partial)).resolves.toBe(true);
+    // The first worker stops here, without releasing its lease: nobody else runs meanwhile.
+    await expect(second.acquire()).resolves.toBeNull();
+
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const resumed = await second.acquire();
+    expect(resumed?.state).toEqual(partial);
+    // The first worker's lease is gone: its late writes change nothing.
+    await expect(first.advance(held?.id ?? '', { after: lumen, retries: [] })).resolves.toBe(false);
+    await first.release(held?.id ?? '', { after: lumen, retries: [] });
+    await expect(second.advance(resumed?.id ?? '', { after: lumen, retries: [] })).resolves.toBe(
+      true,
+    );
+    await second.release(resumed?.id ?? '', { after: lumen, retries: [] });
+    const reacquired = await first.acquire();
+    expect(reacquired?.state).toEqual({ after: lumen, retries: [] });
+    await first.release(reacquired?.id ?? '', { after: null, retries: [] });
+  });
   it('removes the reconciliation schedule while disabled and restores it once enabled again', async () => {
     const workers = service().get(JobWorkerRegistry);
     const scheduler = service().get(JobScheduler);

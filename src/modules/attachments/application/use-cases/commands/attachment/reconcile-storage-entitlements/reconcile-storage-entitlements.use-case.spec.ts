@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { BillingEntitlementAnswer } from '../../../../models/billing/billing-entitlement-answer.model.js';
+import type { EntitlementReconciliationState } from '../../../../models/billing/entitlement-reconciliation-state.model.js';
+import type { BillingEntitlements } from '../../../../ports/outbound/billing/attachment/billing-entitlements.port.js';
+import type { EntitlementReconciliationCursor } from '../../../../ports/outbound/persistence/attachment/entitlement-reconciliation-cursor.port.js';
 import type { ApplyStorageEntitlementInput } from '../apply-storage-entitlement/apply-storage-entitlement.input.js';
 import type { ApplyStorageEntitlementOutput } from '../apply-storage-entitlement/apply-storage-entitlement.output.js';
 import { ReconcileStorageEntitlements } from './reconcile-storage-entitlements.use-case.js';
@@ -21,6 +24,47 @@ function directory(organizations: readonly string[]) {
   };
 }
 
+/** The persisted state in memory, with one lease at a time. */
+class MemoryCursor implements EntitlementReconciliationCursor {
+  // #region Properties
+  /** The persisted state. */
+  public state: EntitlementReconciliationState = { after: null, retries: [] };
+
+  /** The live lease, or 
+ull. */
+  public lease: string | null = null;
+
+  /** Leases granted so far. */
+  private leases = 0;
+  // #endregion
+
+  // #region Methods
+  /** Grants a lease when none is live. */
+  public acquire() {
+    if (this.lease !== null) return Promise.resolve(null);
+    this.leases += 1;
+    this.lease = `lease-${String(this.leases)}`;
+    return Promise.resolve({ id: this.lease, state: this.state });
+  }
+
+  /** Saves under the live lease only. */
+  public advance(leaseId: string, state: EntitlementReconciliationState) {
+    if (leaseId !== this.lease) return Promise.resolve(false);
+    this.state = state;
+    return Promise.resolve(true);
+  }
+
+  /** Saves and ends the live lease, if it is this one. */
+  public release(leaseId: string, state: EntitlementReconciliationState) {
+    if (leaseId === this.lease) {
+      this.state = state;
+      this.lease = null;
+    }
+    return Promise.resolve();
+  }
+  // #endregion
+}
+
 const team = (version: number): BillingEntitlementAnswer => ({
   snapshot: { version, plan: 'team', seatLimit: 18, limitBytes: 100_000_000_000n },
   failure: null,
@@ -35,6 +79,28 @@ const input = (signal: AbortSignal = new AbortController().signal) => ({
   signal,
   inOrganization: <T>(_organizationId: string, work: () => Promise<T>): Promise<T> => work(),
 });
+
+/** A reconciliation over `organizations` whose Billing answers `find`. */
+function reconciliation(
+  organizations: readonly string[],
+  find: BillingEntitlements['find'],
+  execute: (
+    input: ApplyStorageEntitlementInput,
+  ) => Promise<ApplyStorageEntitlementOutput> = unchanged,
+  cursor = new MemoryCursor(),
+) {
+  return {
+    cursor,
+    reconcile: new ReconcileStorageEntitlements(
+      cursor,
+      directory(organizations),
+      { find },
+      {
+        execute,
+      },
+    ),
+  };
+}
 
 describe('ReconcileStorageEntitlements', () => {
   it('applies the snapshots Billing answers and passes failures over by id', async () => {
@@ -54,10 +120,10 @@ describe('ReconcileStorageEntitlements', () => {
       const decision = decisions.get(applied.organizationId) ?? 'unchanged';
       return decision instanceof Error ? Promise.reject(decision) : Promise.resolve(decision);
     });
-    const reconcile = new ReconcileStorageEntitlements(
-      directory([atelier, lumen, studio, minuit]),
-      { find: (id) => Promise.resolve(answers.get(id) ?? team(1)) },
-      { execute: apply },
+    const { reconcile, cursor } = reconciliation(
+      [atelier, lumen, studio, minuit],
+      (id) => Promise.resolve(answers.get(id) ?? team(1)),
+      apply,
     );
 
     await expect(reconcile.execute(input())).resolves.toEqual({
@@ -66,6 +132,8 @@ describe('ReconcileStorageEntitlements', () => {
       failedOrganizationIds: [lumen, minuit],
       anomalousOrganizationIds: [],
       interrupted: false,
+      contended: false,
+      unauthorized: false,
     });
     expect(apply).toHaveBeenCalledWith({
       organizationId: atelier,
@@ -74,17 +142,24 @@ describe('ReconcileStorageEntitlements', () => {
       seatLimit: 18,
       limitBytes: 100_000_000_000n,
     });
-    expect(apply).toHaveBeenCalledTimes(3);
+    expect(cursor.state).toEqual({
+      after: null,
+      retries: [
+        { organizationId: lumen, runsLeft: 3 },
+        { organizationId: minuit, runsLeft: 3 },
+      ],
+    });
+    expect(cursor.lease).toBeNull();
   });
 
   it('reports a conflicting or decreasing snapshot as an anomaly', async () => {
-    const [atelier, lumen] = ids(2);
+    const [atelier = '', lumen = ''] = ids(2);
     const decisions: readonly ApplyStorageEntitlementOutput[] = ['conflict', 'decrease'];
     let call = 0;
-    const reconcile = new ReconcileStorageEntitlements(
-      directory([atelier ?? '', lumen ?? '']),
-      { find: () => Promise.resolve(team(4)) },
-      { execute: () => Promise.resolve(decisions[call++] ?? 'unchanged') },
+    const { reconcile } = reconciliation(
+      [atelier, lumen],
+      () => Promise.resolve(team(4)),
+      () => Promise.resolve(decisions[call++] ?? 'unchanged'),
     );
 
     await expect(reconcile.execute(input())).resolves.toMatchObject({
@@ -96,16 +171,10 @@ describe('ReconcileStorageEntitlements', () => {
   it('visits at most 200 organizations a run, continues after them, then wraps to the first', async () => {
     const organizations = ids(250);
     const visits: string[] = [];
-    const reconcile = new ReconcileStorageEntitlements(
-      directory(organizations),
-      {
-        find: (id) => {
-          visits.push(id);
-          return Promise.resolve(team(1));
-        },
-      },
-      { execute: unchanged },
-    );
+    const { reconcile } = reconciliation(organizations, (id) => {
+      visits.push(id);
+      return Promise.resolve(team(1));
+    });
 
     await expect(reconcile.execute(input())).resolves.toMatchObject({ visited: 200 });
     await expect(reconcile.execute(input())).resolves.toMatchObject({ visited: 50 });
@@ -118,74 +187,113 @@ describe('ReconcileStorageEntitlements', () => {
   it('retries a failed organization first in the next three runs, then leaves it to the cursor', async () => {
     const [atelier = '', lumen = '', studio = ''] = ids(3);
     const visits: string[] = [];
-    const reconcile = new ReconcileStorageEntitlements(
-      directory([atelier, lumen, studio]),
-      {
-        find: (id) => {
-          visits.push(id);
-          return Promise.resolve(id === lumen ? unavailable : team(1));
-        },
-      },
-      { execute: unchanged },
-    );
+    const { reconcile } = reconciliation([atelier, lumen, studio], (id) => {
+      visits.push(id);
+      return Promise.resolve(id === lumen ? unavailable : team(1));
+    });
 
-    // Run 1 visits all three; lumen fails. Runs 2 to 4 retry lumen first, then the cursor, which
-    // wrapped, skips the pending retry.
     for (let run = 0; run < 4; run += 1) await reconcile.execute(input());
 
     expect(visits).toEqual([
-      atelier,
-      lumen,
-      studio,
-      lumen,
-      atelier,
-      studio,
-      lumen,
-      atelier,
-      studio,
-      lumen,
-      atelier,
-      studio,
+      ...[atelier, lumen, studio],
+      ...[lumen, atelier, studio],
+      ...[lumen, atelier, studio],
+      ...[lumen, atelier, studio],
     ]);
-    // Its retries used up, lumen is visited again by the cursor only.
     visits.length = 0;
     await reconcile.execute(input());
     expect(visits).toEqual([atelier, lumen, studio]);
+  });
+
+  it('takes at most 20 retries a run and moves a retry that fails again to the back', async () => {
+    const failing = ids(25);
+    const [healthy = ''] = ids(1, 100);
+    const visits: string[] = [];
+    const { reconcile, cursor } = reconciliation([...failing, healthy], (id) => {
+      visits.push(id);
+      return Promise.resolve(id === healthy ? team(1) : unavailable);
+    });
+
+    await reconcile.execute(input());
+    visits.length = 0;
+    await expect(reconcile.execute(input())).resolves.toMatchObject({ visited: 21 });
+
+    // The first 20 retries, then the cursor, which passes the pending ones by.
+    expect(visits).toEqual([...failing.slice(0, 20), healthy]);
+    expect(cursor.state.retries.map(({ organizationId }) => organizationId)).toEqual([
+      ...failing.slice(20),
+      ...failing.slice(0, 20),
+    ]);
   });
 
   it('stops at its deadline, aborting the Billing call, and keeps the cursor before the interrupted organization', async () => {
     const [atelier = '', lumen = '', studio = ''] = ids(3);
     const visits: string[] = [];
     let deadline = new AbortController();
-    const reconcile = new ReconcileStorageEntitlements(
-      directory([atelier, lumen, studio]),
-      {
-        find: (id, signal) => {
-          visits.push(id);
-          if (id === lumen && visits.length === 2) {
-            // The deadline passes during this call, which the signal aborts.
-            deadline.abort();
-            expect(signal.aborted).toBe(true);
-            return Promise.resolve(unavailable);
-          }
-          return Promise.resolve(team(1));
-        },
-      },
-      { execute: unchanged },
-    );
+    const { reconcile, cursor } = reconciliation([atelier, lumen, studio], (id, signal) => {
+      visits.push(id);
+      if (id === lumen && visits.length === 2) {
+        deadline.abort();
+        expect(signal.aborted).toBe(true);
+        return Promise.resolve(unavailable);
+      }
+      return Promise.resolve(team(1));
+    });
 
-    await expect(reconcile.execute(input(deadline.signal))).resolves.toEqual({
+    await expect(reconcile.execute(input(deadline.signal))).resolves.toMatchObject({
       visited: 1,
-      applied: 0,
       failedOrganizationIds: [],
-      anomalousOrganizationIds: [],
       interrupted: true,
     });
+    expect(cursor.state).toEqual({ after: atelier, retries: [] });
     deadline = new AbortController();
     await expect(reconcile.execute(input(deadline.signal))).resolves.toMatchObject({
       visited: 2,
       interrupted: false,
     });
     expect(visits).toEqual([atelier, lumen, lumen, studio]);
+  });
+
+  it('does nothing while another worker holds the state, and stops once its lease is lost', async () => {
+    const [atelier = '', lumen = ''] = ids(2);
+    const cursor = new MemoryCursor();
+    cursor.lease = 'other-worker';
+    const find = vi.fn(() => Promise.resolve(team(1)));
+    const { reconcile } = reconciliation([atelier, lumen], find, unchanged, cursor);
+
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 0,
+      contended: true,
+    });
+    expect(find).not.toHaveBeenCalled();
+
+    cursor.lease = null;
+    find.mockImplementationOnce(() => {
+      // Another worker takes the state over after the lease expired.
+      cursor.lease = 'other-worker';
+      return Promise.resolve(team(1));
+    });
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 1,
+      contended: true,
+    });
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(cursor.state).toEqual({ after: null, retries: [] });
+  });
+
+  it('stops at once when Billing refuses the token of Storage, without moving the cursor', async () => {
+    const [atelier = '', lumen = ''] = ids(2);
+    const find = vi.fn(() =>
+      Promise.resolve<BillingEntitlementAnswer>({ snapshot: null, failure: 'unauthorized' }),
+    );
+    const { reconcile, cursor } = reconciliation([atelier, lumen], find);
+
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 0,
+      failedOrganizationIds: [],
+      unauthorized: true,
+    });
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(cursor.state).toEqual({ after: null, retries: [] });
   });
 });

@@ -6,7 +6,11 @@ import type { FactoryProvider } from '@nestjs/common';
 import type { AppConfig } from '../../../../../../config/app-config.js';
 import { ApplyStorageEntitlement } from '../../../../application/use-cases/commands/attachment/apply-storage-entitlement/apply-storage-entitlement.use-case.js';
 import { ReconcileStorageEntitlements } from '../../../../application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
-import { HttpBillingEntitlements } from '../../../../infrastructure/adapters/billing/http-billing-entitlements.adapter.js';
+import {
+  HttpBillingEntitlements,
+  tenantAnswersOutsideTheBreaker,
+} from '../../../../infrastructure/adapters/billing/http-billing-entitlements.adapter.js';
+import { DrizzleEntitlementReconciliationCursor } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-entitlement-reconciliation-cursor.repository.js';
 import { DrizzleStorageEntitlementDirectory } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-storage-entitlement-directory.repository.js';
 import { ReconcileStorageEntitlementsHandler } from '../../../../presentation/jobs/handlers/attachment/reconcile-storage-entitlements.handler.js';
 
@@ -32,8 +36,11 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
         baseUrl,
         signer: await InternalTokenSigner.create({ issuer: 'storage-service', privateJwk }),
         callTimeoutMs: 2_000,
+        // Its own breaker, which Billing's answers about one organization never open.
+        fetch: tenantAnswersOutsideTheBreaker(),
       });
       return new ReconcileStorageEntitlements(
+        new DrizzleEntitlementReconciliationCursor(system),
         new DrizzleStorageEntitlementDirectory(system),
         new HttpBillingEntitlements(client),
         apply,

@@ -28,7 +28,8 @@ function inStorageOrganization<T>(organizationId: string, work: () => Promise<T>
  * removal of runs already queued, which wait without a worker until their retention ends, or run
  * once, harmlessly, when the switch is on again. A run stops taking work at its deadline. An
  * organization passed over (Billing confirmed nothing, or applying failed) is logged by id only, at
- * `warn`; the run itself succeeds, so one organization never holds the others back.
+ * `warn`; the run itself succeeds, so one organization never holds the others back. Billing refusing
+ * Storage's own token stops the run and logs one `error` instead (`upstream.unauthorized`).
  */
 export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstrap {
   // #region Properties
@@ -76,6 +77,15 @@ export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstr
       signal: AbortSignal.any([job.signal, AbortSignal.timeout(this.runBudgetMs)]),
       inOrganization: inStorageOrganization,
     });
+    if (outcome.unauthorized) {
+      // One configuration defect for every organization, not a failure of one: the key of Storage
+      // is missing from Billing's trusted issuers, or differs. Neither the token nor a body is kept.
+      this.logger.error(
+        { code: 'upstream.unauthorized', service: 'billing-service', visited: outcome.visited },
+        'Billing refused the token of storage-service; the reconciliation stopped',
+      );
+      return;
+    }
     if (outcome.failedOrganizationIds.length > 0 || outcome.anomalousOrganizationIds.length > 0) {
       this.logger.warn(outcome, 'Storage entitlement reconciliation passed organizations over');
     } else if (outcome.applied > 0 || outcome.interrupted) {
