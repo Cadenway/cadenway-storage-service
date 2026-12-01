@@ -45,8 +45,9 @@ Storage commits the attachment deletion. The endpoint and its refusals are priva
 
 With byte admission enabled, authenticated finalization and Intake verification add the actual
 verified bytes under the same tenant transaction lock. The quota counts ready files and verified
-Intake reservations. A tenant starts at the Free baseline of 2,000,000,000 bytes and uses its
-latest accepted Billing projection when present. A claim transfers its reservation to a ready
+Intake reservations. A tenant starts at the legacy Free baseline of 2,000,000,000 bytes, Billing's version zero, and uses its
+latest accepted Billing projection when present, such as the current Free allowance of
+5,000,000,000 bytes Billing commits at the next version when it migrates the organization. A claim transfers its reservation to a ready
 file atomically. A verified reservation lasts until the authoritative claim or release. A new
 upload also charges the declared size of every outstanding Attachment and Intake staging
 capability. Its allowance remains charged until the signed deadline, including after upload
@@ -157,8 +158,11 @@ A task purge leaves the attachment in measured usage until Storage commits its d
 
 Byte admission and the internal `ApplyStorageEntitlement` command share the tenant storage quota
 lock under `READ COMMITTED`. Admissions read usage and the effective limit in a single statement
-after the lock. A newer Billing snapshot can lower the ceiling to the Free baseline when it
-declares the Free plan, five seats and 2,000,000,000 bytes. Its version is recorded even if an
+after the lock. A newer Billing snapshot can lower the ceiling to a Free allowance when it
+declares the Free plan with a canonical allowance (`@cadenway/contracts` 0.52.0): at version zero
+only the legacy baseline of five seats and 2,000,000,000 bytes; at a committed version the current
+Free allowance of ten seats and 5,000,000,000 bytes, or the former one, which Billing committed
+before it migrated the organization. A Free snapshot with any other limits is invalid. Its version is recorded even if an
 intermediate snapshot was missed. A replay of the current version and limit succeeds without a
 write. An older version, conflicting replay or another decrease leaves the projection in effect.
 After applying a lower limit, admission refuses additional bytes that would exceed the ceiling.
