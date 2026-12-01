@@ -38,6 +38,7 @@ import {
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
   RECONCILE_PROFILE_MEDIA_QUEUE,
+  RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
   SWEEP_ATTACHMENT_CLEANUP_QUEUE,
   SWEEP_PROFILE_MEDIA_QUEUE,
 } from '../src/config/job-queues.js';
@@ -50,6 +51,7 @@ import { UploadTransferTicket } from '../src/infrastructure/object-storage/uploa
 import type { AttachmentObjectStore } from '../src/modules/attachments/application/ports/outbound/object-storage/attachment/attachment-object-store.port.js';
 import { CleanPurgedTask } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-purged-task/clean-purged-task.use-case.js';
 import { CleanAttachmentObjects } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-attachment-objects/clean-attachment-objects.use-case.js';
+import { ReconcileStorageEntitlements } from '../src/modules/attachments/application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
 import { StartAttachmentUpload } from '../src/modules/attachments/application/use-cases/commands/attachment/start-attachment-upload/start-attachment-upload.use-case.js';
 import { IntakeAttachment } from '../src/modules/attachments/domain/aggregates/intake-attachment/intake-attachment.aggregate.js';
 import { UploadReceiptCodec } from '../src/modules/attachments/infrastructure/adapters/crypto/upload-receipt.codec.js';
@@ -322,6 +324,26 @@ class WiringProbeController {
 
 describe('storage-service wiring', () => {
   const gateway = keyPair();
+  const storageSigningKey = keyPair();
+  // Billing's getBillingEntitlementInternal: the entitlement of the organization the signed token
+  // names, when the scenario gives one, and the claims of the tokens it received.
+  const billingAnswers = new Map<string, Record<string, unknown>>();
+  const billingClaims: string[] = [];
+  const billing = createHttpServer((incoming, outgoing) => {
+    const token = (incoming.headers.authorization ?? '').replace(/^Bearer /u, '');
+    const claims = Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8');
+    billingClaims.push(claims);
+    const organizationId = [...billingAnswers.keys()].find((id) => claims.includes(id));
+    const answer = organizationId === undefined ? undefined : billingAnswers.get(organizationId);
+    outgoing.setHeader('Cache-Control', 'private, no-store');
+    if (incoming.url !== '/internal/v1/billing/entitlement' || answer === undefined) {
+      outgoing.writeHead(503, { 'Content-Type': 'application/problem+json' });
+      outgoing.end(JSON.stringify({ status: 503, code: 'billing.unavailable' }));
+      return;
+    }
+    outgoing.writeHead(200, { 'Content-Type': 'application/json' });
+    outgoing.end(JSON.stringify(answer));
+  });
   let app: NestExpressApplication | undefined;
   let signer: InternalTokenSigner;
   let migrator: pg.Pool;
@@ -383,6 +405,17 @@ describe('storage-service wiring', () => {
     vi.stubEnv('NATS_USER', 'storage');
     vi.stubEnv('NATS_PASSWORD', 'storage');
     vi.stubEnv('STORAGE_BILLING_ENTITLEMENTS_ENABLED', 'true');
+    await new Promise<void>((resolve) => billing.listen(0, '127.0.0.1', resolve));
+    const billingAddress = billing.address();
+    if (billingAddress === null || typeof billingAddress === 'string') {
+      throw new Error('The fake Billing has no address.');
+    }
+    vi.stubEnv('STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED', 'true');
+    vi.stubEnv('BILLING_SERVICE_URL', `http://127.0.0.1:${String(billingAddress.port)}`);
+    vi.stubEnv(
+      'STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK',
+      JSON.stringify({ ...storageSigningKey.privateJwk, kid: 'test-storage-service' }),
+    );
     vi.stubEnv('INTERNAL_TOKEN_AUDIENCE', 'storage-service');
     vi.stubEnv(
       'INTERNAL_TOKEN_TRUSTED_ISSUERS',
@@ -422,6 +455,11 @@ describe('storage-service wiring', () => {
       releaseShutdown();
       await app?.close();
       await migrator.end();
+      await new Promise<void>((resolve) => {
+        billing.close(() => {
+          resolve();
+        });
+      });
     } finally {
       vi.unstubAllEnvs();
       compose('down', '--volumes', '--remove-orphans');
@@ -479,6 +517,7 @@ describe('storage-service wiring', () => {
       PURGE_UPLOAD_RECEIPTS_QUEUE,
       RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
       RECONCILE_PROFILE_MEDIA_QUEUE,
+      RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
       SWEEP_ATTACHMENT_CLEANUP_QUEUE,
       SWEEP_PROFILE_MEDIA_QUEUE,
     ];
@@ -2746,6 +2785,109 @@ describe('storage-service wiring', () => {
     expect(other.rows).toEqual([]);
   }, 30_000);
 
+  it('recovers a missed Billing snapshot from the signed entitlement without another subscription change', async () => {
+    const tenant = service().get(TenantTransactionRunner);
+    const organizationId = randomUUID();
+    const consumer = 'storage-service__apply-storage-byte-entitlement';
+    const team: SubscriptionChangedV1 = {
+      id: randomUUID(),
+      occurredAt: '2026-11-21T14:08:00.000Z',
+      organizationId,
+      actor: { type: 'system', id: 'billing-service' },
+      version: 2,
+      plan: 'team',
+      seatLimit: 18,
+      storageByteLimit: 100_000_000_000,
+    };
+    const publish = (event: SubscriptionChangedV1): void => {
+      expect(
+        brokerAccepts(
+          { NATS_USER: 'billing', NATS_PASSWORD: 'billing' },
+          '--inbox-prefix',
+          '_INBOX.billing',
+          'pub',
+          'evt.subscription.changed.v1',
+          JSON.stringify(event),
+        ),
+      ).toBe(true);
+    };
+    const current = async (): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select version::text, limit_bytes::text from storage_byte_entitlements where organization_id = $1',
+            [organizationId],
+          );
+          return result.rows;
+        }),
+      );
+    const processed = async (eventId: string): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select event_id from processed_events where consumer = $1 and event_id = $2',
+            [consumer, eventId],
+          );
+          return result.rows;
+        }),
+      );
+
+    publish(team);
+    await vi.waitFor(
+      async () => {
+        expect(await current()).toEqual([{ version: '2', limit_bytes: '100000000000' }]);
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    // The return to Free never reaches the projection: its delivery is refused, as a dead letter
+    // or a release that refused it would leave it.
+    const lost = {
+      ...team,
+      id: randomUUID(),
+      version: 3,
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      actor: { type: 'system' as const, id: 'task-service' },
+    };
+    publish(lost);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await processed(lost.id)).toEqual([]);
+    expect(await current()).toEqual([{ version: '2', limit_bytes: '100000000000' }]);
+
+    billingAnswers.set(organizationId, {
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      version: 3,
+    });
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const inOrganization = <T>(id: string, work: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId: id, actor: { type: 'system', id: null }, role: null, scopes: [] },
+        work,
+      );
+    // Passes of the cursor over every projection, until it reaches this organization; the other
+    // organizations get no answer and are passed over.
+    const recovered: number[] = [];
+    for (let pass = 0; pass < 5 && recovered.length === 0; pass += 1) {
+      const outcome = await reconcile.execute({
+        signal: new AbortController().signal,
+        inOrganization,
+      });
+      expect(outcome.failedOrganizationIds).not.toContain(organizationId);
+      if (outcome.applied > 0) recovered.push(outcome.applied);
+    }
+
+    expect(recovered).toEqual([1]);
+    expect(await current()).toEqual([{ version: '3', limit_bytes: '5000000000' }]);
+    const signed = billingClaims.find((claims) => claims.includes(organizationId)) ?? '';
+    expect(JSON.parse(signed)).toMatchObject({ iss: 'storage-service', aud: 'billing-service' });
+
+    // Billing answers the same version again: nothing more changes.
+    await reconcile.execute({ signal: new AbortController().signal, inOrganization });
+    expect(await current()).toEqual([{ version: '3', limit_bytes: '5000000000' }]);
+  }, 30_000);
   it('runs against a broker that enforces the permissions of cadenway-ops', () => {
     const storage = { NATS_USER: 'storage', NATS_PASSWORD: 'storage' };
 

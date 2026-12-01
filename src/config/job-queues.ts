@@ -15,6 +15,10 @@ export const SWEEP_PROFILE_MEDIA_QUEUE: string = 'storage.sweep-profile-media';
 /** System-only queue for inventory of known profile media objects after an erasure. */
 export const RECONCILE_PROFILE_MEDIA_QUEUE: string = 'storage.reconcile-profile-media';
 
+/** System-only queue for reconciling the byte entitlements with Billing's signed snapshot. */
+export const RECONCILE_STORAGE_ENTITLEMENTS_QUEUE: string =
+  'storage.reconcile-storage-entitlements';
+
 /** Queue declarations shared by the migrator and the application worker. */
 export const jobQueues: readonly JobQueueDeclaration[] = [
   {
@@ -68,6 +72,17 @@ export const jobQueues: readonly JobQueueDeclaration[] = [
     retryBackoff: true,
     retryDelayMaxSeconds: 300,
     expireInSeconds: 60,
+    retentionSeconds: 1_209_600,
+    deleteAfterSeconds: 604_800,
+    deadLetterRetentionSeconds: 1_209_600,
+  },
+  {
+    name: RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
+    retryLimit: 3,
+    retryDelaySeconds: 30,
+    retryBackoff: true,
+    retryDelayMaxSeconds: 600,
+    expireInSeconds: 300,
     retentionSeconds: 1_209_600,
     deleteAfterSeconds: 604_800,
     deadLetterRetentionSeconds: 1_209_600,

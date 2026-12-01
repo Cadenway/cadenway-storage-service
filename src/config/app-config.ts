@@ -1,5 +1,13 @@
-import { baseConfigShape, internalTokenVerifierConfigShape } from '@cadenway/nest-common';
-import type { BaseConfig, InternalTokenVerifierConfig } from '@cadenway/nest-common';
+import {
+  baseConfigShape,
+  internalTokenSignerConfigShape,
+  internalTokenVerifierConfigShape,
+} from '@cadenway/nest-common';
+import type {
+  BaseConfig,
+  InternalTokenSignerConfig,
+  InternalTokenVerifierConfig,
+} from '@cadenway/nest-common';
 import { databaseConfigShape } from '@cadenway/nest-common/database';
 import type { DatabaseConfig } from '@cadenway/nest-common/database';
 import { messagingConfigShape } from '@cadenway/nest-messaging';
@@ -140,6 +148,10 @@ const optionalProjectionCursorSecret = z
  *   optional comma-separated public Ed25519 JWKs for issuers absent from the explicit trust map.
  * - `SEARCH_PROJECTION_CURSOR_SECRET` and `BILLING_PROJECTION_CURSOR_SECRET`: separate optional
  *   service keys for authenticating export cursors across replicas.
+ * - `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED`: schedules the reconciliation of the byte
+ *   entitlements with Billing's signed `getBillingEntitlementInternal`. Defaults to false; when true,
+ *   `BILLING_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` (the Ed25519 private JWK
+ *   that signs as `storage-service`, whose public key Billing must trust) are required.
  *
  * - `S3_*`: internal and browser-facing endpoints, bucket, region and credentials are required
  *   together with `STORAGE_UPLOAD_RECEIPT_KEYS` when object storage is configured.
@@ -160,7 +172,15 @@ export type AppConfig = BaseConfig &
     readonly BILLING_PROJECTION_CURSOR_SECRET?: string;
     readonly STORAGE_BYTE_QUOTA_ENABLED: boolean;
     readonly STORAGE_BILLING_ENTITLEMENTS_ENABLED: boolean;
+    readonly STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: boolean;
+    readonly BILLING_SERVICE_URL?: string;
+    readonly STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK?: InternalTokenSignerConfig['INTERNAL_TOKEN_PRIVATE_JWK'];
   };
+
+/** Reads an empty variable as an absent one. */
+function emptyAsAbsent(value: unknown): unknown {
+  return value === '' ? undefined : value;
+}
 
 /**
  * Constant appConfigSchema
@@ -192,6 +212,16 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
         .enum(['true', 'false'])
         .default('false')
         .transform((value) => value === 'true'),
+      STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: z
+        .enum(['true', 'false'])
+        .default('false')
+        .transform((value) => value === 'true'),
+      // Compose passes an unset variable as an empty one (`:-`): both read as absent.
+      BILLING_SERVICE_URL: z.preprocess(emptyAsAbsent, z.url({ protocol: /^https?$/u }).optional()),
+      STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: z.preprocess(
+        emptyAsAbsent,
+        internalTokenSignerConfigShape.INTERNAL_TOKEN_PRIVATE_JWK.optional(),
+      ),
     }),
     optionalObjectStorage,
   )
@@ -206,6 +236,19 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       },
       context,
     ): AppConfig => {
+      if (
+        config.STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED &&
+        (config.BILLING_SERVICE_URL === undefined ||
+          config.STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK === undefined)
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED'],
+          message:
+            'Configure BILLING_SERVICE_URL and STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK with the reconciliation.',
+        });
+        return z.NEVER;
+      }
       const trustedIssuers = { ...config.INTERNAL_TOKEN_TRUSTED_ISSUERS };
       const fallbacks = [
         ['search-service', 'SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS', searchKeys],

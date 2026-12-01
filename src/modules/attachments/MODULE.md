@@ -126,6 +126,31 @@ dead-letter policy. Enable
 `STORAGE_BILLING_ENTITLEMENTS_ENABLED` after the broker permissions are deployed. Snapshot
 consumption can start before enabling `STORAGE_BYTE_QUOTA_ENABLED`.
 
+A snapshot the durable never applies (a dead letter, retries used up, a release that refused it)
+would otherwise leave the projection behind Billing until the next subscription change. The
+system schedule `storage.reconcile-storage-entitlements` (every ten minutes in UTC, queue declared
+in `src/config/job-queues.ts` and provisioned by the migrator) recovers it from Billing's signed
+`getBillingEntitlementInternal` (`openapi/internal/billing-service.yaml`), which allows the issuer
+`storage-service` with its own `system` actor and the organization claim
+(`ReconcileStorageEntitlements`). A run visits at most 200 organizations with a projection, in id
+order, from where the previous run of the process stopped, in read-only system pages of 100 on the
+primary key of `storage_byte_entitlements`, and wraps to the first after the last; the cursor lives
+in the process, so a restart starts from the first one again. For each organization it asks
+Billing outside any transaction (2 s timeout), then applies the snapshot through
+`ApplyStorageEntitlement`, under the tenant storage quota lock with the same classifier as the
+event: only a strictly newer version changes the projection. An organization Billing confirms
+nothing for (refused, unavailable or an answer outside the contract) or whose application fails is
+passed over, logged at `warn` by id only, and visited on the next pass; so is one whose snapshot
+conflicts with the projection or lowers it outside a Free return. Organizations without a projection
+are not visited: they stay on the legacy Free baseline until an event reaches them.
+
+The schedule runs only while `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` is `true` (default
+`false`, in `.env.example` and `deploy/compose.yaml`); it then requires `BILLING_SERVICE_URL`
+(`STORAGE_BILLING_SERVICE_URL` in cadenway-ops) and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK`,
+the secret Ed25519 key Storage signs with as `storage-service`. **Before enabling it**, cadenway-ops
+provisions both and billing-service trusts the public half of that key for the issuer
+`storage-service`; until then Billing refuses the token and every organization is passed over.
+
 ## Invariants
 
 - An upload authorizes a five-minute multipart POST to one staging key in the organization prefix
