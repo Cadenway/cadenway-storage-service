@@ -16,6 +16,8 @@ function billing(respond: () => Response | Promise<Response>): {
   const client: Pick<InternalHttpClient, 'fetch'> = {
     fetch: (_path, init) => {
       claims.push(init?.claims);
+      if (init?.signal?.aborted === true)
+        return Promise.reject(new Error('The deadline aborted the call.'));
       return Promise.resolve(respond());
     },
   };
@@ -34,7 +36,7 @@ describe('HttpBillingEntitlements', () => {
   it('answers the snapshot of a conforming answer, signed as the storage-service system actor', async () => {
     const { adapter, claims } = billing(() => json(200, FREE));
 
-    await expect(adapter.find(ATELIER_NORD)).resolves.toEqual({
+    await expect(adapter.find(ATELIER_NORD, new AbortController().signal)).resolves.toEqual({
       snapshot: { plan: 'free', seatLimit: 10, limitBytes: 5_000_000_000n, version: 1 },
       failure: null,
     });
@@ -63,10 +65,20 @@ describe('HttpBillingEntitlements', () => {
   ] as const)(
     'answers %s for a failed confirmation, never a snapshot',
     async (failure, respond) => {
-      await expect(billing(respond).adapter.find(ATELIER_NORD)).resolves.toEqual({
+      await expect(
+        billing(respond).adapter.find(ATELIER_NORD, new AbortController().signal),
+      ).resolves.toEqual({
         snapshot: null,
         failure,
       });
     },
   );
+
+  it('answers unavailable, without calling Billing to the end, once the deadline of the caller passed', async () => {
+    const deadline = new AbortController();
+    deadline.abort();
+    await expect(
+      billing(() => json(200, FREE)).adapter.find(ATELIER_NORD, deadline.signal),
+    ).resolves.toEqual({ snapshot: null, failure: 'unavailable' });
+  });
 });

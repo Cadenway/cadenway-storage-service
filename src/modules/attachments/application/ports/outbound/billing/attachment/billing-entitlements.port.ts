@@ -7,8 +7,9 @@ export interface BillingEntitlements {
    * Reads the current entitlement snapshot of an organization.
    *
    * @param organizationId - The organization, signed in the token as its claim.
+   * @param signal - Aborts the call, as `unavailable`, when the caller's deadline is reached.
    * @returns The snapshot, or why Billing confirmed none.
    */
-  find(organizationId: string): Promise<BillingEntitlementAnswer>;
+  find(organizationId: string, signal: AbortSignal): Promise<BillingEntitlementAnswer>;
   // #endregion
 }

@@ -21,6 +21,7 @@ import type {
   OrganizationContext,
 } from '@cadenway/nest-common';
 import { SystemTransactionRunner, TenantTransactionRunner } from '@cadenway/nest-common/database';
+import { JobScheduler, JobWorkerRegistry } from '@cadenway/nest-jobs/runtime';
 import { Controller, Get, Injectable, Module } from '@nestjs/common';
 import type { BeforeApplicationShutdown } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -52,6 +53,7 @@ import type { AttachmentObjectStore } from '../src/modules/attachments/applicati
 import { CleanPurgedTask } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-purged-task/clean-purged-task.use-case.js';
 import { CleanAttachmentObjects } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-attachment-objects/clean-attachment-objects.use-case.js';
 import { ReconcileStorageEntitlements } from '../src/modules/attachments/application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
+import { ReconcileStorageEntitlementsHandler } from '../src/modules/attachments/presentation/jobs/handlers/attachment/reconcile-storage-entitlements.handler.js';
 import { StartAttachmentUpload } from '../src/modules/attachments/application/use-cases/commands/attachment/start-attachment-upload/start-attachment-upload.use-case.js';
 import { IntakeAttachment } from '../src/modules/attachments/domain/aggregates/intake-attachment/intake-attachment.aggregate.js';
 import { UploadReceiptCodec } from '../src/modules/attachments/infrastructure/adapters/crypto/upload-receipt.codec.js';
@@ -337,8 +339,10 @@ describe('storage-service wiring', () => {
     const answer = organizationId === undefined ? undefined : billingAnswers.get(organizationId);
     outgoing.setHeader('Cache-Control', 'private, no-store');
     if (incoming.url !== '/internal/v1/billing/entitlement' || answer === undefined) {
-      outgoing.writeHead(503, { 'Content-Type': 'application/problem+json' });
-      outgoing.end(JSON.stringify({ status: 503, code: 'billing.unavailable' }));
+      // An answer that confirms nothing, without opening the circuit breaker of the client, which
+      // five server errors in a row would open for every organization.
+      outgoing.writeHead(409, { 'Content-Type': 'application/problem+json' });
+      outgoing.end(JSON.stringify({ status: 409, code: 'test.unconfirmed' }));
       return;
     }
     outgoing.writeHead(200, { 'Content-Type': 'application/json' });
@@ -410,7 +414,8 @@ describe('storage-service wiring', () => {
     if (billingAddress === null || typeof billingAddress === 'string') {
       throw new Error('The fake Billing has no address.');
     }
-    vi.stubEnv('STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED', 'true');
+    // The reconciliation is built (its Billing client is configured) but not scheduled: the tests
+    // drive it directly, and no scheduled run ever races them.
     vi.stubEnv('BILLING_SERVICE_URL', `http://127.0.0.1:${String(billingAddress.port)}`);
     vi.stubEnv(
       'STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK',
@@ -2888,6 +2893,93 @@ describe('storage-service wiring', () => {
     await reconcile.execute({ signal: new AbortController().signal, inOrganization });
     expect(await current()).toEqual([{ version: '3', limit_bytes: '5000000000' }]);
   }, 30_000);
+
+  it('recovers the first snapshot of an organization with attachments and no projection', async () => {
+    const tenant = service().get(TenantTransactionRunner);
+    const organizationId = randomUUID();
+    const current = async (): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select version::text, limit_bytes::text from storage_byte_entitlements where organization_id = $1',
+            [organizationId],
+          );
+          return result.rows;
+        }),
+      );
+    // Storage activity without a projection: its first snapshot, the migration to the current
+    // Free allowance, never reached the durable.
+    await runWithOrganizationContext(memberOf(organizationId), () =>
+      tenant.run((tx) =>
+        tx.client.query(
+          `insert into attachments
+             (organization_id, id, task_key, author_user_id, object_key, staging_object_key,
+              file_name, content_type, size_bytes, status, scan_status, version, reserved_at, expires_at)
+           values ($1, uuidv7(), 'CAD-482', $2, 'first-ready', 'first-staging',
+                   'ready.txt', 'text/plain', 25000000, 'ready', 'verified', 1, now(), now())`,
+          [organizationId, camilleMartinId],
+        ),
+      ),
+    );
+    expect(await current()).toEqual([]);
+    billingAnswers.set(organizationId, {
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      version: 1,
+    });
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const inOrganization = <T>(id: string, work: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId: id, actor: { type: 'system', id: null }, role: null, scopes: [] },
+        work,
+      );
+
+    await vi.waitFor(
+      async () => {
+        await reconcile.execute({ signal: new AbortController().signal, inOrganization });
+        expect(await current()).toEqual([{ version: '1', limit_bytes: '5000000000' }]);
+      },
+      { timeout: 20_000, interval: 0 },
+    );
+  }, 30_000);
+
+  it('removes the reconciliation schedule while disabled and restores it once enabled again', async () => {
+    const workers = service().get(JobWorkerRegistry);
+    const scheduler = service().get(JobScheduler);
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const handler = (enabled: boolean): ReconcileStorageEntitlementsHandler =>
+      new ReconcileStorageEntitlementsHandler(
+        workers,
+        scheduler,
+        reconcile,
+        RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
+        enabled,
+      );
+    const schedules = async (): Promise<readonly unknown[]> =>
+      (
+        await migrator.query<{ key: string; cron: string; timezone: string }>(
+          'select key, cron, timezone from pgboss.schedule where name = $1 order by key',
+          [RECONCILE_STORAGE_ENTITLEMENTS_QUEUE],
+        )
+      ).rows;
+    const scheduled = [{ key: 'ten-minutes', cron: '*/10 * * * *', timezone: 'UTC' }];
+
+    // This deployment starts disabled: no schedule is left behind.
+    expect(await schedules()).toEqual([]);
+    await handler(true).synchronizeSchedule();
+    expect(await schedules()).toEqual(scheduled);
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+    await handler(true).synchronizeSchedule();
+    expect(await schedules()).toEqual(scheduled);
+    // Disabled again, so no scheduled run reaches the other tests.
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+  });
+
   it('runs against a broker that enforces the permissions of cadenway-ops', () => {
     const storage = { NATS_USER: 'storage', NATS_PASSWORD: 'storage' };
 

@@ -20,8 +20,11 @@ export class HttpBillingEntitlements implements BillingEntitlements {
   // #endregion
 
   // #region Methods
-  /** Reads the current entitlement of an organization. */
-  public async find(organizationId: string): Promise<BillingEntitlementAnswer> {
+  /** Reads the current entitlement of an organization, within 2 s and the caller's signal. */
+  public async find(
+    organizationId: string,
+    signal: AbortSignal,
+  ): Promise<BillingEntitlementAnswer> {
     assertNoActiveTransaction();
     let response: Response;
     try {
@@ -32,7 +35,7 @@ export class HttpBillingEntitlements implements BillingEntitlements {
           scopes: [],
         },
         headers: { accept: 'application/json, application/problem+json' },
-        signal: AbortSignal.timeout(2_000),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
         cache: 'no-store',
       });
     } catch {

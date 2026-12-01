@@ -11,9 +11,9 @@ import { DrizzleStorageEntitlementDirectory } from '../../../../infrastructure/p
 import { ReconcileStorageEntitlementsHandler } from '../../../../presentation/jobs/handlers/attachment/reconcile-storage-entitlements.handler.js';
 
 /**
- * Builds the reconciliation with the client of Billing signed as `storage-service`, or `null` while
- * `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` is off (the configuration then requires neither the
- * Billing URL nor the signing key).
+ * Builds the reconciliation with the client of Billing signed as `storage-service` whenever
+ * `BILLING_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` are configured, or `null`
+ * without them. `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` only decides whether it is scheduled.
  */
 export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStorageEntitlements | null> =
   {
@@ -26,13 +26,7 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
     ): Promise<ReconcileStorageEntitlements | null> => {
       const baseUrl = config.BILLING_SERVICE_URL;
       const privateJwk = config.STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK;
-      if (
-        !config.STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED ||
-        baseUrl === undefined ||
-        privateJwk === undefined
-      ) {
-        return null;
-      }
+      if (baseUrl === undefined || privateJwk === undefined) return null;
       const client = new InternalHttpClient({
         service: 'billing-service',
         baseUrl,
@@ -47,17 +41,21 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
     },
   };
 
-/** Schedules the reconciliation on its system queue when it is built. */
+/**
+ * Schedules the reconciliation on its system queue while the switch is on (the configuration then
+ * requires the client), and removes the schedule while it is off.
+ */
 export function reconcileStorageEntitlementsHandlerProvider(
   queue: string,
 ): FactoryProvider<ReconcileStorageEntitlementsHandler> {
   return {
     provide: ReconcileStorageEntitlementsHandler,
-    inject: [JobWorkerRegistry, JobScheduler, ReconcileStorageEntitlements],
+    inject: [JobWorkerRegistry, JobScheduler, ReconcileStorageEntitlements, CONFIG],
     useFactory: (
       workers: JobWorkerRegistry,
       scheduler: JobScheduler,
       reconcile: ReconcileStorageEntitlements | null,
+      { STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED }: Readonly<AppConfig>,
     ): ReconcileStorageEntitlementsHandler =>
       new ReconcileStorageEntitlementsHandler(
         workers,
@@ -66,7 +64,7 @@ export function reconcileStorageEntitlementsHandlerProvider(
           execute: () => Promise.reject(new Error('Storage entitlement reconciliation is off.')),
         },
         queue,
-        reconcile !== null,
+        STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED && reconcile !== null,
       ),
   };
 }

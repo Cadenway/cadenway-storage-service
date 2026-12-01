@@ -1,13 +1,15 @@
-/** Lists the organizations with a Storage byte entitlement projection, across tenants. */
+/** Lists, across tenants, the organizations whose byte entitlement Storage reconciles. */
 export interface StorageEntitlementDirectory {
   // #region Methods
   /**
-   * One page of organization ids with a projection, in ascending order, after `after`.
+   * One page of organization ids, in ascending order, after `after`: the organizations with a byte
+   * entitlement projection and those with Storage activity (attachments or Intake reservations)
+   * without one, each once.
    *
    * @param after - The last id of the previous page, or `null` for the first one.
    * @param limit - The page size.
    * @returns At most `limit` ids.
    */
-  listProjectedOrganizations(after: string | null, limit: number): Promise<readonly string[]>;
+  listOrganizations(after: string | null, limit: number): Promise<readonly string[]>;
   // #endregion
 }
