@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   classifyStorageEntitlement,
+  currentFreeAllowance,
   freeStorageEntitlement,
 } from './storage-entitlement.policy.js';
 
@@ -41,6 +42,44 @@ describe('Storage byte entitlement updates', () => {
     expect(classifyStorageEntitlement(freeStorageEntitlement, { ...free, version: 6 })).toBe(
       'newer',
     );
+  });
+
+  it('applies a versioned Free snapshot with the current allowance of ten seats and 5 GB', () => {
+    const migrated = { ...free, ...currentFreeAllowance, version: 1 };
+    expect(classifyStorageEntitlement(freeStorageEntitlement, migrated)).toBe('newer');
+    expect(classifyStorageEntitlement(migrated, migrated)).toBe('unchanged');
+    // The version-zero baseline stays valid, an older snapshot once Billing migrated.
+    expect(classifyStorageEntitlement(migrated, free)).toBe('stale');
+    // A return to Free with the current allowance lowers a Team ceiling.
+    expect(classifyStorageEntitlement(current, { ...migrated, version: 4 })).toBe('newer');
+    expect(
+      classifyStorageEntitlement(
+        { version: 4, limitBytes: 100_000_000_000n },
+        { ...migrated, version: 5 },
+      ),
+    ).toBe('newer');
+  });
+
+  it('keeps version zero for the legacy baseline only', () => {
+    expect(
+      classifyStorageEntitlement(freeStorageEntitlement, {
+        ...free,
+        ...currentFreeAllowance,
+        version: 0,
+      }),
+    ).toBe('invalid');
+  });
+
+  it('rejects Free snapshots that mix the current and the former allowance', () => {
+    for (const [seatLimit, limitBytes] of [
+      [10, 2_000_000_000n],
+      [5, 5_000_000_000n],
+      [9, 5_000_000_000n],
+    ] as const) {
+      expect(
+        classifyStorageEntitlement(current, { ...free, version: 4, seatLimit, limitBytes }),
+      ).toBe('invalid');
+    }
   });
 
   it('rejects invalid Free snapshots and keeps the PostgreSQL byte floor', () => {

@@ -64,6 +64,7 @@ describe('appConfigSchema', () => {
       NATS_PASSWORD: 'storage',
       STORAGE_BYTE_QUOTA_ENABLED: false,
       STORAGE_BILLING_ENTITLEMENTS_ENABLED: false,
+      STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: false,
       INTERNAL_TOKEN_AUDIENCE: 'storage-service',
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
@@ -164,6 +165,45 @@ describe('appConfigSchema', () => {
       expect(() => loadConfig(appConfigSchema, input)).toThrow(setting);
       expect(() => loadConfig(appConfigSchema, input)).not.toThrow(/fixture-sensitive-value/u);
     }
+  });
+
+  it('requires the Billing URL and the signing key only with the entitlement reconciliation', () => {
+    const enabled = { ...complete, STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: 'true' };
+    expect(() => loadConfig(appConfigSchema, enabled)).toThrow(
+      /STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED/u,
+    );
+    expect(() =>
+      loadConfig(appConfigSchema, {
+        ...enabled,
+        BILLING_SERVICE_URL: 'http://billing-service:3012',
+      }),
+    ).toThrow(/STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED/u);
+
+    const privateJwk = JSON.stringify({
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: randomBytes(32).toString('base64url'),
+      d: randomBytes(32).toString('base64url'),
+      kid: 'storage-current',
+    });
+    expect(
+      loadConfig(appConfigSchema, {
+        ...enabled,
+        BILLING_SERVICE_URL: 'http://billing-service:3012',
+        STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: privateJwk,
+      }),
+    ).toMatchObject({
+      STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: true,
+      BILLING_SERVICE_URL: 'http://billing-service:3012',
+    });
+    // Compose passes the unset variables of a disabled reconciliation as empty ones.
+    expect(
+      loadConfig(appConfigSchema, {
+        ...complete,
+        BILLING_SERVICE_URL: '',
+        STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: '',
+      }),
+    ).toMatchObject({ STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: false });
   });
 
   it('refuses malformed or private Search fallback keys without echoing the supplied value', () => {

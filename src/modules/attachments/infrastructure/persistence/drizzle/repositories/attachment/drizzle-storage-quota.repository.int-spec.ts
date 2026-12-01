@@ -423,6 +423,16 @@ describe('storage verified byte admission', () => {
       ),
     );
     expect(preserved.rows).toEqual([{ ready: '80', verified: '1' }]);
+
+    // Billing migrates the former Free allowance to the current one at the next version.
+    await expect(apply(4, 5_000_000_000n, 'free', 10)).resolves.toBe('applied');
+    await expect(apply(4, 5_000_000_000n, 'free', 10)).resolves.toBe('unchanged');
+    await expect(apply(5, 5_000_000_000n, 'free', 5)).resolves.toBe('invalid');
+    // The version-zero legacy baseline stays a valid, older snapshot.
+    await expect(apply(0, 2_000_000_000n, 'free')).resolves.toBe('stale');
+    await expect(
+      work.run(upgradedOrganization, (tx) => tx.lockAndReadStorageAdmission()),
+    ).resolves.toEqual({ usedBytes: 2_000_000_007n, limitBytes: 5_000_000_000n });
     await expect(
       work.run(freeOrganization, (tx) => tx.lockAndReadStorageEntitlement()),
     ).resolves.toEqual({ version: 0, limitBytes: 2_000_000_000n });

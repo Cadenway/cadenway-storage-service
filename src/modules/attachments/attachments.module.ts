@@ -3,6 +3,7 @@ import { Module, type MiddlewareConsumer, type NestModule } from '@nestjs/common
 import {
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
+  RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
   SWEEP_ATTACHMENT_CLEANUP_QUEUE,
 } from '../../config/job-queues.js';
 import { noStoreIntakeAttachments } from '../../infrastructure/http/no-store-intake-attachments.middleware.js';
@@ -11,6 +12,10 @@ import { attachmentObjectStoreProvider } from './composition/providers/adapters/
 import { attachmentUnitOfWorkProvider } from './composition/providers/adapters/attachment/attachment-unit-of-work.provider.js';
 import { purgeUploadReceiptsHandlerProvider } from './composition/providers/adapters/attachment/purge-upload-receipts-handler.provider.js';
 import { reconcileAttachmentObjectsHandlerProvider } from './composition/providers/adapters/attachment/reconcile-attachment-objects-handler.provider.js';
+import {
+  reconcileStorageEntitlementsHandlerProvider,
+  reconcileStorageEntitlementsProvider,
+} from './composition/providers/adapters/attachment/reconcile-storage-entitlements-handler.provider.js';
 import { sweepAttachmentCleanupHandlerProvider } from './composition/providers/adapters/attachment/sweep-attachment-cleanup-handler.provider.js';
 import { taskPurgedHandlerProvider } from './composition/providers/adapters/attachment/task-purged-handler.provider.js';
 import { billingSubscriptionChangedHandlerProvider } from './composition/providers/adapters/billing/billing-subscription-changed-handler.provider.js';
@@ -56,6 +61,8 @@ import { AttachmentSearchProjectionsController } from './presentation/http/contr
     taskPurgedHandlerProvider,
     intakeAttachmentDecisionsHandlerProvider,
     billingSubscriptionChangedHandlerProvider,
+    reconcileStorageEntitlementsProvider,
+    reconcileStorageEntitlementsHandlerProvider(RECONCILE_STORAGE_ENTITLEMENTS_QUEUE),
   ],
 })
 export class AttachmentsModule implements NestModule {

@@ -21,6 +21,7 @@ import type {
   OrganizationContext,
 } from '@cadenway/nest-common';
 import { SystemTransactionRunner, TenantTransactionRunner } from '@cadenway/nest-common/database';
+import { JobScheduler, JobWorkerRegistry } from '@cadenway/nest-jobs/runtime';
 import { Controller, Get, Injectable, Module } from '@nestjs/common';
 import type { BeforeApplicationShutdown } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -38,6 +39,7 @@ import {
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
   RECONCILE_PROFILE_MEDIA_QUEUE,
+  RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
   SWEEP_ATTACHMENT_CLEANUP_QUEUE,
   SWEEP_PROFILE_MEDIA_QUEUE,
 } from '../src/config/job-queues.js';
@@ -50,6 +52,8 @@ import { UploadTransferTicket } from '../src/infrastructure/object-storage/uploa
 import type { AttachmentObjectStore } from '../src/modules/attachments/application/ports/outbound/object-storage/attachment/attachment-object-store.port.js';
 import { CleanPurgedTask } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-purged-task/clean-purged-task.use-case.js';
 import { CleanAttachmentObjects } from '../src/modules/attachments/application/use-cases/commands/attachment/clean-attachment-objects/clean-attachment-objects.use-case.js';
+import { ReconcileStorageEntitlements } from '../src/modules/attachments/application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
+import { ReconcileStorageEntitlementsHandler } from '../src/modules/attachments/presentation/jobs/handlers/attachment/reconcile-storage-entitlements.handler.js';
 import { StartAttachmentUpload } from '../src/modules/attachments/application/use-cases/commands/attachment/start-attachment-upload/start-attachment-upload.use-case.js';
 import { IntakeAttachment } from '../src/modules/attachments/domain/aggregates/intake-attachment/intake-attachment.aggregate.js';
 import { UploadReceiptCodec } from '../src/modules/attachments/infrastructure/adapters/crypto/upload-receipt.codec.js';
@@ -61,6 +65,7 @@ import {
   DrizzleIntakeAttachmentReconciliation,
 } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-attachment-reconciliation.repository.js';
 import { DrizzleAttachmentTransaction } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-attachment-transaction.repository.js';
+import { DrizzleEntitlementReconciliationCursor } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-entitlement-reconciliation-cursor.repository.js';
 import { DrizzleExpiredUploadReceipts } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-expired-upload-receipts.repository.js';
 import { DrizzleIntakeAttachmentTransaction } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/attachment/drizzle-intake-attachment-transaction.repository.js';
 import { DrizzleBillingAttachmentUsageReader } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/billing/drizzle-billing-attachment-usage.repository.js';
@@ -133,6 +138,7 @@ const attachmentTables = [
   'intake_attachment_upload_claims',
   'intake_attachments',
   'storage_byte_entitlements',
+  'storage_entitlement_reconciliation_cursors',
 ] as const;
 
 const profileTables = [
@@ -149,7 +155,7 @@ const serviceTables = [
   ...profileTables,
   'upload_transfer_uses',
 ].sort();
-const appliedMigrations = 10;
+const appliedMigrations = 11;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -322,6 +328,28 @@ class WiringProbeController {
 
 describe('storage-service wiring', () => {
   const gateway = keyPair();
+  const storageSigningKey = keyPair();
+  // Billing's getBillingEntitlementInternal: the entitlement of the organization the signed token
+  // names, when the scenario gives one, and the claims of the tokens it received.
+  const billingAnswers = new Map<string, Record<string, unknown>>();
+  const billingClaims: string[] = [];
+  const billing = createHttpServer((incoming, outgoing) => {
+    const token = (incoming.headers.authorization ?? '').replace(/^Bearer /u, '');
+    const claims = Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8');
+    billingClaims.push(claims);
+    const organizationId = [...billingAnswers.keys()].find((id) => claims.includes(id));
+    const answer = organizationId === undefined ? undefined : billingAnswers.get(organizationId);
+    outgoing.setHeader('Cache-Control', 'private, no-store');
+    if (incoming.url !== '/internal/v1/billing/entitlement' || answer === undefined) {
+      // An answer that confirms nothing, without opening the circuit breaker of the client, which
+      // five server errors in a row would open for every organization.
+      outgoing.writeHead(409, { 'Content-Type': 'application/problem+json' });
+      outgoing.end(JSON.stringify({ status: 409, code: 'test.unconfirmed' }));
+      return;
+    }
+    outgoing.writeHead(200, { 'Content-Type': 'application/json' });
+    outgoing.end(JSON.stringify(answer));
+  });
   let app: NestExpressApplication | undefined;
   let signer: InternalTokenSigner;
   let migrator: pg.Pool;
@@ -383,6 +411,18 @@ describe('storage-service wiring', () => {
     vi.stubEnv('NATS_USER', 'storage');
     vi.stubEnv('NATS_PASSWORD', 'storage');
     vi.stubEnv('STORAGE_BILLING_ENTITLEMENTS_ENABLED', 'true');
+    await new Promise<void>((resolve) => billing.listen(0, '127.0.0.1', resolve));
+    const billingAddress = billing.address();
+    if (billingAddress === null || typeof billingAddress === 'string') {
+      throw new Error('The fake Billing has no address.');
+    }
+    // The reconciliation is built (its Billing client is configured) but not scheduled: the tests
+    // drive it directly, and no scheduled run ever races them.
+    vi.stubEnv('BILLING_SERVICE_URL', `http://127.0.0.1:${String(billingAddress.port)}`);
+    vi.stubEnv(
+      'STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK',
+      JSON.stringify({ ...storageSigningKey.privateJwk, kid: 'test-storage-service' }),
+    );
     vi.stubEnv('INTERNAL_TOKEN_AUDIENCE', 'storage-service');
     vi.stubEnv(
       'INTERNAL_TOKEN_TRUSTED_ISSUERS',
@@ -422,6 +462,11 @@ describe('storage-service wiring', () => {
       releaseShutdown();
       await app?.close();
       await migrator.end();
+      await new Promise<void>((resolve) => {
+        billing.close(() => {
+          resolve();
+        });
+      });
     } finally {
       vi.unstubAllEnvs();
       compose('down', '--volumes', '--remove-orphans');
@@ -479,6 +524,7 @@ describe('storage-service wiring', () => {
       PURGE_UPLOAD_RECEIPTS_QUEUE,
       RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
       RECONCILE_PROFILE_MEDIA_QUEUE,
+      RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
       SWEEP_ATTACHMENT_CLEANUP_QUEUE,
       SWEEP_PROFILE_MEDIA_QUEUE,
     ];
@@ -520,11 +566,13 @@ describe('storage-service wiring', () => {
           policyname:
             tablename === 'attachment_reconciliation_cursors'
               ? 'attachment_reconciliation_system_access'
-              : tablename === 'profile_media_cursors'
-                ? 'profile_media_cursors_system_access'
-                : tablename === 'upload_transfer_uses'
-                  ? 'upload_transfer_uses_system_only'
-                  : `${tablename}_organization_isolation`,
+              : tablename === 'storage_entitlement_reconciliation_cursors'
+                ? 'storage_entitlement_reconciliation_system_access'
+                : tablename === 'profile_media_cursors'
+                  ? 'profile_media_cursors_system_access'
+                  : tablename === 'upload_transfer_uses'
+                    ? 'upload_transfer_uses_system_only'
+                    : `${tablename}_organization_isolation`,
         })),
     );
   });
@@ -1011,7 +1059,11 @@ describe('storage-service wiring', () => {
       );
       expect(counts).toEqual(
         attachmentTables.map((table) =>
-          organizationId === atelierNordId && table !== 'attachment_reconciliation_cursors' ? 1 : 0,
+          organizationId === atelierNordId &&
+          table !== 'attachment_reconciliation_cursors' &&
+          table !== 'storage_entitlement_reconciliation_cursors'
+            ? 1
+            : 0,
         ),
       );
     }
@@ -2745,6 +2797,226 @@ describe('storage-service wiring', () => {
     );
     expect(other.rows).toEqual([]);
   }, 30_000);
+
+  it('recovers a missed Billing snapshot from the signed entitlement without another subscription change', async () => {
+    const tenant = service().get(TenantTransactionRunner);
+    const organizationId = randomUUID();
+    const consumer = 'storage-service__apply-storage-byte-entitlement';
+    const team: SubscriptionChangedV1 = {
+      id: randomUUID(),
+      occurredAt: '2026-11-21T14:08:00.000Z',
+      organizationId,
+      actor: { type: 'system', id: 'billing-service' },
+      version: 2,
+      plan: 'team',
+      seatLimit: 18,
+      storageByteLimit: 100_000_000_000,
+    };
+    const publish = (event: SubscriptionChangedV1): void => {
+      expect(
+        brokerAccepts(
+          { NATS_USER: 'billing', NATS_PASSWORD: 'billing' },
+          '--inbox-prefix',
+          '_INBOX.billing',
+          'pub',
+          'evt.subscription.changed.v1',
+          JSON.stringify(event),
+        ),
+      ).toBe(true);
+    };
+    const current = async (): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select version::text, limit_bytes::text from storage_byte_entitlements where organization_id = $1',
+            [organizationId],
+          );
+          return result.rows;
+        }),
+      );
+    const processed = async (eventId: string): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select event_id from processed_events where consumer = $1 and event_id = $2',
+            [consumer, eventId],
+          );
+          return result.rows;
+        }),
+      );
+
+    publish(team);
+    await vi.waitFor(
+      async () => {
+        expect(await current()).toEqual([{ version: '2', limit_bytes: '100000000000' }]);
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    // The return to Free never reaches the projection: its delivery is refused, as a dead letter
+    // or a release that refused it would leave it.
+    const lost = {
+      ...team,
+      id: randomUUID(),
+      version: 3,
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      actor: { type: 'system' as const, id: 'task-service' },
+    };
+    publish(lost);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(await processed(lost.id)).toEqual([]);
+    expect(await current()).toEqual([{ version: '2', limit_bytes: '100000000000' }]);
+
+    billingAnswers.set(organizationId, {
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      version: 3,
+    });
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const inOrganization = <T>(id: string, work: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId: id, actor: { type: 'system', id: null }, role: null, scopes: [] },
+        work,
+      );
+    // Passes of the cursor over every projection, until it reaches this organization; the other
+    // organizations get no answer and are passed over.
+    const recovered: number[] = [];
+    for (let pass = 0; pass < 5 && recovered.length === 0; pass += 1) {
+      const outcome = await reconcile.execute({
+        signal: new AbortController().signal,
+        inOrganization,
+      });
+      expect(outcome.failedOrganizationIds).not.toContain(organizationId);
+      if (outcome.applied > 0) recovered.push(outcome.applied);
+    }
+
+    expect(recovered).toEqual([1]);
+    expect(await current()).toEqual([{ version: '3', limit_bytes: '5000000000' }]);
+    const signed = billingClaims.find((claims) => claims.includes(organizationId)) ?? '';
+    expect(JSON.parse(signed)).toMatchObject({ iss: 'storage-service', aud: 'billing-service' });
+
+    // Billing answers the same version again: nothing more changes.
+    await reconcile.execute({ signal: new AbortController().signal, inOrganization });
+    expect(await current()).toEqual([{ version: '3', limit_bytes: '5000000000' }]);
+  }, 30_000);
+
+  it('recovers the first snapshot of an organization with attachments and no projection', async () => {
+    const tenant = service().get(TenantTransactionRunner);
+    const organizationId = randomUUID();
+    const current = async (): Promise<readonly unknown[]> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result = await tx.client.query(
+            'select version::text, limit_bytes::text from storage_byte_entitlements where organization_id = $1',
+            [organizationId],
+          );
+          return result.rows;
+        }),
+      );
+    // Storage activity without a projection: its first snapshot, the migration to the current
+    // Free allowance, never reached the durable.
+    await runWithOrganizationContext(memberOf(organizationId), () =>
+      tenant.run((tx) =>
+        tx.client.query(
+          `insert into attachments
+             (organization_id, id, task_key, author_user_id, object_key, staging_object_key,
+              file_name, content_type, size_bytes, status, scan_status, version, reserved_at, expires_at)
+           values ($1, uuidv7(), 'CAD-482', $2, 'first-ready', 'first-staging',
+                   'ready.txt', 'text/plain', 25000000, 'ready', 'verified', 1, now(), now())`,
+          [organizationId, camilleMartinId],
+        ),
+      ),
+    );
+    expect(await current()).toEqual([]);
+    billingAnswers.set(organizationId, {
+      plan: 'free',
+      seatLimit: 10,
+      storageByteLimit: 5_000_000_000,
+      version: 1,
+    });
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const inOrganization = <T>(id: string, work: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId: id, actor: { type: 'system', id: null }, role: null, scopes: [] },
+        work,
+      );
+
+    await vi.waitFor(
+      async () => {
+        await reconcile.execute({ signal: new AbortController().signal, inOrganization });
+        expect(await current()).toEqual([{ version: '1', limit_bytes: '5000000000' }]);
+      },
+      { timeout: 20_000, interval: 0 },
+    );
+  }, 30_000);
+
+  it('lets a second worker resume the reconciliation state once the first one stopped without releasing it', async () => {
+    const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+    await system.run(({ db }) =>
+      db.execute(sql`delete from storage_entitlement_reconciliation_cursors`),
+    );
+    const first = new DrizzleEntitlementReconciliationCursor(system, 1);
+    const second = new DrizzleEntitlementReconciliationCursor(system, 1);
+    const [atelier = '', lumen = ''] = [randomUUID(), randomUUID()].sort();
+
+    const held = await first.acquire();
+    expect(held?.state).toEqual({ after: null, retries: [] });
+    const partial = { after: atelier, retries: [{ organizationId: lumen, runsLeft: 2 }] };
+    await expect(first.advance(held?.id ?? '', partial)).resolves.toBe(true);
+    // The first worker stops here, without releasing its lease: nobody else runs meanwhile.
+    await expect(second.acquire()).resolves.toBeNull();
+
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    const resumed = await second.acquire();
+    expect(resumed?.state).toEqual(partial);
+    // The first worker's lease is gone: its late writes change nothing.
+    await expect(first.advance(held?.id ?? '', { after: lumen, retries: [] })).resolves.toBe(false);
+    await first.release(held?.id ?? '', { after: lumen, retries: [] });
+    await expect(second.advance(resumed?.id ?? '', { after: lumen, retries: [] })).resolves.toBe(
+      true,
+    );
+    await second.release(resumed?.id ?? '', { after: lumen, retries: [] });
+    const reacquired = await first.acquire();
+    expect(reacquired?.state).toEqual({ after: lumen, retries: [] });
+    await first.release(reacquired?.id ?? '', { after: null, retries: [] });
+  });
+  it('removes the reconciliation schedule while disabled and restores it once enabled again', async () => {
+    const workers = service().get(JobWorkerRegistry);
+    const scheduler = service().get(JobScheduler);
+    const reconcile = service().get(ReconcileStorageEntitlements);
+    const handler = (enabled: boolean): ReconcileStorageEntitlementsHandler =>
+      new ReconcileStorageEntitlementsHandler(
+        workers,
+        scheduler,
+        reconcile,
+        RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
+        enabled,
+      );
+    const schedules = async (): Promise<readonly unknown[]> =>
+      (
+        await migrator.query<{ key: string; cron: string; timezone: string }>(
+          'select key, cron, timezone from pgboss.schedule where name = $1 order by key',
+          [RECONCILE_STORAGE_ENTITLEMENTS_QUEUE],
+        )
+      ).rows;
+    const scheduled = [{ key: 'ten-minutes', cron: '*/10 * * * *', timezone: 'UTC' }];
+
+    // This deployment starts disabled: no schedule is left behind.
+    expect(await schedules()).toEqual([]);
+    await handler(true).synchronizeSchedule();
+    expect(await schedules()).toEqual(scheduled);
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+    await handler(true).synchronizeSchedule();
+    expect(await schedules()).toEqual(scheduled);
+    // Disabled again, so no scheduled run reaches the other tests.
+    await handler(false).synchronizeSchedule();
+    expect(await schedules()).toEqual([]);
+  });
 
   it('runs against a broker that enforces the permissions of cadenway-ops', () => {
     const storage = { NATS_USER: 'storage', NATS_PASSWORD: 'storage' };
