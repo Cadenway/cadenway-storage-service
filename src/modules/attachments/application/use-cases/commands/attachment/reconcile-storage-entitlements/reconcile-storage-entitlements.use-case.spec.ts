@@ -30,8 +30,7 @@ class MemoryCursor implements EntitlementReconciliationCursor {
   /** The persisted state. */
   public state: EntitlementReconciliationState = { after: null, retries: [] };
 
-  /** The live lease, or 
-ull. */
+  /** The live lease, or `null`. */
   public lease: string | null = null;
 
   /** Leases granted so far. */
@@ -134,6 +133,7 @@ describe('ReconcileStorageEntitlements', () => {
       interrupted: false,
       contended: false,
       unauthorized: false,
+      outage: false,
     });
     expect(apply).toHaveBeenCalledWith({
       organizationId: atelier,
@@ -294,6 +294,46 @@ describe('ReconcileStorageEntitlements', () => {
       unauthorized: true,
     });
     expect(find).toHaveBeenCalledTimes(1);
+    expect(cursor.state).toEqual({ after: null, retries: [] });
+  });
+
+  it('stops at an open breaker without passing the organization in hand nor charging its retry', async () => {
+    const [atelier = '', lumen = '', studio = ''] = ids(3);
+    const cursor = new MemoryCursor();
+    cursor.state = { after: null, retries: [{ organizationId: studio, runsLeft: 2 }] };
+    const find = vi.fn(() =>
+      Promise.resolve<BillingEntitlementAnswer>({ snapshot: null, failure: 'outage' }),
+    );
+    const { reconcile } = reconciliation([atelier, lumen, studio], find, unchanged, cursor);
+
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 0,
+      failedOrganizationIds: [],
+      outage: true,
+    });
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(cursor.state).toEqual({
+      after: null,
+      retries: [{ organizationId: studio, runsLeft: 2 }],
+    });
+
+    // Mid-page: the cursor keeps the last organization it finished with.
+    cursor.state = { after: null, retries: [] };
+    find.mockImplementationOnce(() => Promise.resolve(team(1)));
+    await expect(reconcile.execute(input())).resolves.toMatchObject({ visited: 1, outage: true });
+    expect(cursor.state).toEqual({ after: atelier, retries: [] });
+  });
+
+  it('stops at once when Billing does not allow the issuer or the actor of Storage', async () => {
+    const [atelier = ''] = ids(1);
+    const { reconcile, cursor } = reconciliation([atelier], () =>
+      Promise.resolve<BillingEntitlementAnswer>({ snapshot: null, failure: 'unauthorized' }),
+    );
+
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 0,
+      unauthorized: true,
+    });
     expect(cursor.state).toEqual({ after: null, retries: [] });
   });
 });

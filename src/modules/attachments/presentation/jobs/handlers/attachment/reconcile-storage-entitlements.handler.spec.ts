@@ -36,6 +36,7 @@ const outcome = {
   interrupted: false,
   contended: false,
   unauthorized: false,
+  outage: false,
 };
 
 describe('ReconcileStorageEntitlementsHandler', () => {

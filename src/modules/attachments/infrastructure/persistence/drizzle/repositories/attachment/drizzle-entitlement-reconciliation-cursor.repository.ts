@@ -64,20 +64,6 @@ export class DrizzleEntitlementReconciliationCursor implements EntitlementReconc
 
   /** Saves the state while the lease is live. */
   public advance(leaseId: string, state: EntitlementReconciliationState): Promise<boolean> {
-    return this.write(leaseId, state, false);
-  }
-
-  /** Saves the state and gives the lease up, if it is still this one. */
-  public async release(leaseId: string, state: EntitlementReconciliationState): Promise<void> {
-    await this.write(leaseId, state, true);
-  }
-
-  /** One compare-and-set on the lease id, and on its deadline unless the lease is given up. */
-  private write(
-    leaseId: string,
-    state: EntitlementReconciliationState,
-    release: boolean,
-  ): Promise<boolean> {
     return this.system.run(async ({ db }) => {
       const cursor = storageEntitlementReconciliationCursors;
       const updated = await db
@@ -85,17 +71,36 @@ export class DrizzleEntitlementReconciliationCursor implements EntitlementReconc
         .set({
           afterOrganizationId: state.after,
           retries: sql`${JSON.stringify(state.retries)}::jsonb`,
-          ...(release ? { leaseId: null, leasedUntil: null } : {}),
         })
         .where(
           and(
             eq(cursor.scope, SCOPE),
             eq(cursor.leaseId, leaseId),
-            release ? undefined : gt(cursor.leasedUntil, sql`clock_timestamp()`),
+            gt(cursor.leasedUntil, sql`clock_timestamp()`),
           ),
         )
         .returning({ scope: cursor.scope });
       return updated.length > 0;
+    });
+  }
+
+  /**
+   * Gives the lease up, if it is still this one, and saves the state only while it is live: a worker
+   * whose lease expired never writes progress, which the next worker may already have moved.
+   */
+  public async release(leaseId: string, state: EntitlementReconciliationState): Promise<void> {
+    await this.system.run(async ({ db }) => {
+      const cursor = storageEntitlementReconciliationCursors;
+      const live = sql`${cursor.leasedUntil} > clock_timestamp()`;
+      await db
+        .update(cursor)
+        .set({
+          afterOrganizationId: sql`case when ${live} then ${state.after}::uuid else ${cursor.afterOrganizationId} end`,
+          retries: sql`case when ${live} then ${JSON.stringify(state.retries)}::jsonb else ${cursor.retries} end`,
+          leaseId: null,
+          leasedUntil: null,
+        })
+        .where(and(eq(cursor.scope, SCOPE), eq(cursor.leaseId, leaseId)));
     });
   }
   // #endregion

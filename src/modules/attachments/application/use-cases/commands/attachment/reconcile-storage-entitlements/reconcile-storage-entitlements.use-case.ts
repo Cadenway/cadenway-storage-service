@@ -23,7 +23,7 @@ const RETRY_CAPACITY = 100;
 const RETRY_RUNS = 3;
 
 /** How one organization ended. */
-type Visit = 'applied' | 'kept' | 'anomaly' | 'failed' | 'interrupted' | 'unauthorized';
+type Visit = 'applied' | 'kept' | 'anomaly' | 'failed' | 'interrupted' | 'unauthorized' | 'outage';
 
 /** The mutable outcome of a run. */
 type Outcome = {
@@ -51,7 +51,8 @@ type Outcome = {
  * goes to its back, for three runs at most, then waits for the next pass of the cursor. It then
  * moves the cursor on, 200 organizations in all. It stops taking work once `input.signal` aborts,
  * which also aborts the Billing call in flight; the cursor moves past an organization only once the
- * run is done with it. Billing refusing Storage's token stops the run at once.
+ * run is done with it. Billing refusing Storage itself (its token, issuer or actor) or an open circuit
+ * breaker stops the run at once, before the organization in hand.
  */
 export class ReconcileStorageEntitlements {
   // #region Constructor
@@ -77,6 +78,7 @@ export class ReconcileStorageEntitlements {
       interrupted: false,
       contended: false,
       unauthorized: false,
+      outage: false,
     };
     const lease = await this.cursor.acquire();
     if (lease === null) return { ...outcome, contended: true };
@@ -118,10 +120,7 @@ export class ReconcileStorageEntitlements {
       if (stopped()) break;
       const visit = await this.visit(retry.organizationId, input);
       if (visit === 'interrupted') break;
-      if (visit === 'unauthorized') {
-        outcome.unauthorized = true;
-        return;
-      }
+      if (this.stopsTheRun(visit, outcome)) return;
       retried.add(retry.organizationId);
       retries = retries.filter(({ organizationId }) => organizationId !== retry.organizationId);
       if (visit === 'failed' && retry.runsLeft > 1) {
@@ -148,10 +147,7 @@ export class ReconcileStorageEntitlements {
         if (!pending && !retried.has(organizationId)) {
           const visit = await this.visit(organizationId, input);
           if (visit === 'interrupted') break;
-          if (visit === 'unauthorized') {
-            outcome.unauthorized = true;
-            return;
-          }
+          if (this.stopsTheRun(visit, outcome)) return;
           if (visit === 'failed' && retries.length < RETRY_CAPACITY) {
             retries = [...retries, { organizationId, runsLeft: RETRY_RUNS }];
           }
@@ -164,6 +160,18 @@ export class ReconcileStorageEntitlements {
     outcome.interrupted = stopped();
   }
 
+  /**
+   * Whether a visit stops the whole run, recording why: Billing refusing Storage itself, or the
+   * open circuit breaker (Billing was not asked). Either holds for every organization, so the
+   * organization in hand is neither passed by the cursor nor charged a retry.
+   */
+  private stopsTheRun(visit: Visit, outcome: Outcome): boolean {
+    if (visit === 'unauthorized') outcome.unauthorized = true;
+    else if (visit === 'outage') outcome.outage = true;
+    else return false;
+    return true;
+  }
+
   /** Asks Billing for one organization and applies its snapshot. */
   private async visit(
     organizationId: string,
@@ -171,7 +179,7 @@ export class ReconcileStorageEntitlements {
   ): Promise<Visit> {
     const answer: BillingEntitlementAnswer = await this.billing.find(organizationId, input.signal);
     if (input.signal.aborted) return 'interrupted';
-    if (answer.failure === 'unauthorized') return 'unauthorized';
+    if (answer.failure === 'unauthorized' || answer.failure === 'outage') return answer.failure;
     if (answer.snapshot === null) return 'failed';
     const { snapshot } = answer;
     try {

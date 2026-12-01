@@ -8,7 +8,7 @@ import { ApplyStorageEntitlement } from '../../../../application/use-cases/comma
 import { ReconcileStorageEntitlements } from '../../../../application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
 import {
   HttpBillingEntitlements,
-  tenantAnswersOutsideTheBreaker,
+  billingAnswersReadWithinTheCall,
 } from '../../../../infrastructure/adapters/billing/http-billing-entitlements.adapter.js';
 import { DrizzleEntitlementReconciliationCursor } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-entitlement-reconciliation-cursor.repository.js';
 import { DrizzleStorageEntitlementDirectory } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-storage-entitlement-directory.repository.js';
@@ -36,8 +36,9 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
         baseUrl,
         signer: await InternalTokenSigner.create({ issuer: 'storage-service', privateJwk }),
         callTimeoutMs: 2_000,
-        // Its own breaker, which Billing's answers about one organization never open.
-        fetch: tenantAnswersOutsideTheBreaker(),
+        // Its own breaker, which Billing's answers about one organization never open, and which
+        // counts a body that stalls.
+        fetch: billingAnswersReadWithinTheCall(),
       });
       return new ReconcileStorageEntitlements(
         new DrizzleEntitlementReconciliationCursor(system),

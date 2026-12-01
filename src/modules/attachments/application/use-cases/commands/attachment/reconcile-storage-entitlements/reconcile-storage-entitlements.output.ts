@@ -22,7 +22,13 @@ export interface ReconcileStorageEntitlementsOutput {
   /** Whether another worker held the state, so this run did nothing, or took it over meanwhile. */
   readonly contended: boolean;
 
-  /** Whether Billing refused Storage's token, which stopped the run at once. */
+  /** Whether Billing refused Storage itself (token, issuer or actor), which stopped the run at once. */
   readonly unauthorized: boolean;
+
+  /**
+   * Whether the circuit breaker of the Billing client was open, which stopped the run before the
+   * organization in hand, unchecked and its retries kept.
+   */
+  readonly outage: boolean;
   // #endregion
 }

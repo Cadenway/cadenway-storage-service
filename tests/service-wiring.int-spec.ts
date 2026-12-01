@@ -2982,6 +2982,26 @@ describe('storage-service wiring', () => {
     expect(reacquired?.state).toEqual({ after: lumen, retries: [] });
     await first.release(reacquired?.id ?? '', { after: null, retries: [] });
   });
+  it('keeps a worker whose lease expired from saving its progress when it releases', async () => {
+    const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+    await system.run(({ db }) =>
+      db.execute(sql`delete from storage_entitlement_reconciliation_cursors`),
+    );
+    const late = new DrizzleEntitlementReconciliationCursor(system, 1);
+    const [saved = '', unsaved = ''] = [randomUUID(), randomUUID()].sort();
+
+    const held = await late.acquire();
+    await expect(late.advance(held?.id ?? '', { after: saved, retries: [] })).resolves.toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await late.release(held?.id ?? '', {
+      after: unsaved,
+      retries: [{ organizationId: unsaved, runsLeft: 3 }],
+    });
+
+    const next = await new DrizzleEntitlementReconciliationCursor(system, 1).acquire();
+    expect(next?.state).toEqual({ after: saved, retries: [] });
+    await late.release(next?.id ?? '', { after: null, retries: [] });
+  });
   it('removes the reconciliation schedule while disabled and restores it once enabled again', async () => {
     const workers = service().get(JobWorkerRegistry);
     const scheduler = service().get(JobScheduler);

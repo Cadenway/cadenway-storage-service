@@ -9,38 +9,90 @@ import type { BillingEntitlements } from '../../../application/ports/outbound/bi
 /** Status a tenant answer of Billing is relayed with, outside the circuit breaker of the client. */
 const TENANT_ANSWER_STATUS = 409;
 
+/** Most bytes of a `503` problem read to classify it; a larger one stays a plain `503`. */
+const PROBLEM_BYTES_LIMIT = 8 * 1024;
+
+/** Most bytes of any other answer; a larger one is a defect of Billing, a server error. */
+const ANSWER_BYTES_LIMIT = 64 * 1024;
+
+/** Statuses whose answer has no body. */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([101, 204, 205, 304]);
+
 /**
- * Wraps the `fetch` of the reconciliation's own `InternalHttpClient` so that Billing's answer about
- * one organization never opens the circuit breaker for the others: a `503` whose body is a problem
- * with a `billing.*` code (`billing.unavailable`: Billing could not establish that organization's
- * state) reaches the client as a `409` with the same body, a client error the breaker does not
- * count and the client does not retry. Any other `503`, a server error without such a body, a
- * stalled call or a lost connection still counts, as the client counts them.
+ * Reads a body, `limit` bytes at most, and cancels it beyond.
+ *
+ * @param response - The answer.
+ * @param limit - The most bytes to keep.
+ * @returns The bytes, or `null` when the body is larger.
+ */
+async function readCapped(
+  response: Response,
+  limit: number,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (response.body === null) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
+ * Wraps the `fetch` of the reconciliation's own `InternalHttpClient`:
+ *
+ * - **Within the call.** Every answer's body is read here, inside the client's attempt, so its
+ *   per-call timeout covers a body that stalls and its breaker counts it, then handed to the
+ *   client whole. An answer over 64 KiB, which the contract never gives, becomes a `502`.
+ * - **Tenant answers outside the breaker.** A `503` whose problem has a `billing.*` code
+ *   (`billing.unavailable`: Billing could not establish that organization's state) reaches the
+ *   client as a `409` with the same body, a client error the breaker does not count and the client
+ *   does not retry, so Billing's answer about one organization never opens the breaker for the
+ *   others. Only its first 8 KiB are read to classify it; a larger one, any other `503`, another
+ *   server error, a stall or a lost connection still counts, as the client counts them.
  *
  * @param fetchImplementation - The `fetch` to wrap; the native one by default.
  * @returns The wrapped `fetch`.
  */
-export function tenantAnswersOutsideTheBreaker(
+export function billingAnswersReadWithinTheCall(
   fetchImplementation: typeof fetch = fetch,
 ): typeof fetch {
   return async (input, init) => {
     const response = await fetchImplementation(input, init);
-    const mediaType = response.headers.get('content-type')?.split(';', 1)[0]?.trim();
-    if (response.status !== 503 || mediaType !== 'application/problem+json') return response;
-    const body = await response.text();
-    let code: unknown;
-    try {
-      code = (JSON.parse(body) as { readonly code?: unknown }).code;
-    } catch {
-      code = undefined;
+    const { status, statusText, headers } = response;
+    const mediaType = headers.get('content-type')?.split(';', 1)[0]?.trim();
+    if (status === 503 && mediaType === 'application/problem+json') {
+      const bytes = await readCapped(response, PROBLEM_BYTES_LIMIT);
+      if (bytes === null) return new Response(null, { status, statusText });
+      let code: unknown;
+      try {
+        code = (JSON.parse(new TextDecoder().decode(bytes)) as { readonly code?: unknown }).code;
+      } catch {
+        code = undefined;
+      }
+      const tenant = typeof code === 'string' && code.startsWith('billing.');
+      return new Response(bytes, { status: tenant ? TENANT_ANSWER_STATUS : status, headers });
     }
-    if (typeof code !== 'string' || !code.startsWith('billing.')) {
-      return new Response(body, { status: response.status, headers: response.headers });
-    }
-    return new Response(body, { status: TENANT_ANSWER_STATUS, headers: response.headers });
+    if (NULL_BODY_STATUSES.has(status)) return response;
+    const bytes = await readCapped(response, ANSWER_BYTES_LIMIT);
+    if (bytes === null) return new Response(null, { status: 502 });
+    return new Response(bytes, { status, statusText, headers });
   };
 }
-
 /**
  * `BillingEntitlements` on `GET /internal/v1/billing/entitlement` of billing-service
  * (`getBillingEntitlementInternal`), signed for the organization with the `system` actor
@@ -51,7 +103,7 @@ export function tenantAnswersOutsideTheBreaker(
  */
 export class HttpBillingEntitlements implements BillingEntitlements {
   // #region Constructor
-  /** Takes the signed client of Billing, built with `tenantAnswersOutsideTheBreaker`. */
+  /** Takes the signed client of Billing, built with `billingAnswersReadWithinTheCall`. */
   public constructor(private readonly billing: InternalHttpClient) {}
   // #endregion
 
@@ -109,16 +161,28 @@ export class HttpBillingEntitlements implements BillingEntitlements {
 }
 
 /**
+ * Refusals of Storage itself, the same for every organization: its token refused
+ * (`upstream.unauthorized`, which the client makes of a `401`), or its issuer or actor not allowed
+ * by the operation (`403 auth.issuer-not-allowed`, `auth.actor-not-allowed`).
+ */
+const RUN_WIDE_REFUSALS: ReadonlySet<string> = new Set([
+  'upstream.unauthorized',
+  'auth.issuer-not-allowed',
+  'auth.actor-not-allowed',
+]);
+
+/**
  * Why a call confirmed nothing: the client throws a `ProblemException` for every answer of `400`
- * or more and every failure to answer.
+ * or more and every failure to answer. An open circuit is an `outage`: Billing was not asked.
  *
  * @param error - What the client threw.
  * @returns The failure of the answer.
  */
-function failureOf(error: unknown): 'refused' | 'unavailable' | 'unauthorized' {
+function failureOf(error: unknown): 'refused' | 'unavailable' | 'unauthorized' | 'outage' {
   if (!(error instanceof ProblemException)) return 'unavailable';
   const { code, status } = error.problem;
-  if (code === 'upstream.unauthorized') return 'unauthorized';
+  if (RUN_WIDE_REFUSALS.has(code)) return 'unauthorized';
+  if (code === 'upstream.circuit-open') return 'outage';
   if (code.startsWith('billing.') || status === 503 || status === 429) return 'unavailable';
   return 'refused';
 }
