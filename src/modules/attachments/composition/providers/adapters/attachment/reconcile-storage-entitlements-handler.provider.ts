@@ -7,8 +7,9 @@ import type { AppConfig } from '../../../../../../config/app-config.js';
 import { ApplyStorageEntitlement } from '../../../../application/use-cases/commands/attachment/apply-storage-entitlement/apply-storage-entitlement.use-case.js';
 import { ReconcileStorageEntitlements } from '../../../../application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
 import {
-  HttpBillingEntitlements,
+  BillingCalls,
   billingAnswersReadWithinTheCall,
+  HttpBillingEntitlements,
 } from '../../../../infrastructure/adapters/billing/http-billing-entitlements.adapter.js';
 import { DrizzleEntitlementReconciliationCursor } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-entitlement-reconciliation-cursor.repository.js';
 import { DrizzleStorageEntitlementDirectory } from '../../../../infrastructure/persistence/drizzle/repositories/attachment/drizzle-storage-entitlement-directory.repository.js';
@@ -31,6 +32,8 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
       const baseUrl = config.BILLING_SERVICE_URL;
       const privateJwk = config.STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK;
       if (baseUrl === undefined || privateJwk === undefined) return null;
+      // The requests sent, shared by the wrapped fetch and the adapter, which tell a tripped call.
+      const calls = new BillingCalls();
       const client = new InternalHttpClient({
         service: 'billing-service',
         baseUrl,
@@ -38,12 +41,12 @@ export const reconcileStorageEntitlementsProvider: FactoryProvider<ReconcileStor
         callTimeoutMs: 2_000,
         // Its own breaker, which Billing's answers about one organization never open, and which
         // counts a body that stalls.
-        fetch: billingAnswersReadWithinTheCall(),
+        fetch: billingAnswersReadWithinTheCall(fetch, calls),
       });
       return new ReconcileStorageEntitlements(
         new DrizzleEntitlementReconciliationCursor(system),
         new DrizzleStorageEntitlementDirectory(system),
-        new HttpBillingEntitlements(client),
+        new HttpBillingEntitlements(client, calls),
         apply,
       );
     },

@@ -336,4 +336,27 @@ describe('ReconcileStorageEntitlements', () => {
     });
     expect(cursor.state).toEqual({ after: null, retries: [] });
   });
+
+  it('charges a request that opened the breaker to its organization and stops before the next one', async () => {
+    const [atelier = '', lumen = ''] = ids(2);
+    const find = vi.fn(() =>
+      Promise.resolve<BillingEntitlementAnswer>({ snapshot: null, failure: 'tripped' }),
+    );
+    const { reconcile, cursor } = reconciliation([atelier, lumen], find);
+
+    await expect(reconcile.execute(input())).resolves.toMatchObject({
+      visited: 1,
+      failedOrganizationIds: [atelier],
+      outage: true,
+    });
+    expect(find).toHaveBeenCalledTimes(1);
+    expect(cursor.state).toEqual({
+      after: atelier,
+      retries: [{ organizationId: atelier, runsLeft: 3 }],
+    });
+
+    // Retried first, it is charged again and moves on towards the end of its retries.
+    await reconcile.execute(input());
+    expect(cursor.state.retries).toEqual([{ organizationId: atelier, runsLeft: 2 }]);
+  });
 });

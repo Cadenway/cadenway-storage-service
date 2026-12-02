@@ -91,16 +91,23 @@ export class DrizzleEntitlementReconciliationCursor implements EntitlementReconc
   public async release(leaseId: string, state: EntitlementReconciliationState): Promise<void> {
     await this.system.run(async ({ db }) => {
       const cursor = storageEntitlementReconciliationCursors;
-      const live = sql`${cursor.leasedUntil} > clock_timestamp()`;
-      await db
-        .update(cursor)
-        .set({
-          afterOrganizationId: sql`case when ${live} then ${state.after}::uuid else ${cursor.afterOrganizationId} end`,
-          retries: sql`case when ${live} then ${JSON.stringify(state.retries)}::jsonb else ${cursor.retries} end`,
-          leaseId: null,
-          leasedUntil: null,
-        })
-        .where(and(eq(cursor.scope, SCOPE), eq(cursor.leaseId, leaseId)));
+      // Liveness is read once, in the locked row of the statement, for both progress fields.
+      await db.execute(sql`
+        with held as (
+          select ${cursor.scope} as scope, ${cursor.leasedUntil} > clock_timestamp() as live
+            from ${cursor}
+           where ${cursor.scope} = ${SCOPE} and ${cursor.leaseId} = ${leaseId}::uuid
+             for update
+        )
+        update ${cursor}
+           set after_organization_id =
+                 case when held.live then ${state.after}::uuid else ${cursor.afterOrganizationId} end,
+               retries =
+                 case when held.live then ${JSON.stringify(state.retries)}::jsonb else ${cursor.retries} end,
+               lease_id = null,
+               leased_until = null
+          from held
+         where ${cursor.scope} = held.scope`);
     });
   }
   // #endregion

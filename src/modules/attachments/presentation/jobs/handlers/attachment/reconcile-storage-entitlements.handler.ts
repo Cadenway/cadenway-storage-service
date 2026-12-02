@@ -78,6 +78,12 @@ export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstr
       signal: AbortSignal.any([job.signal, AbortSignal.timeout(this.runBudgetMs)]),
       inOrganization: inStorageOrganization,
     });
+    // The organizations passed over before the run ended, whatever ended it.
+    const passedOver =
+      outcome.failedOrganizationIds.length > 0 || outcome.anomalousOrganizationIds.length > 0;
+    if (passedOver) {
+      this.logger.warn(outcome, 'Storage entitlement reconciliation passed organizations over');
+    }
     if (outcome.unauthorized) {
       // One configuration defect for every organization, not a failure of one: the key of Storage
       // is missing from Billing's trusted issuers or differs, or its issuer or actor is not allowed.
@@ -86,19 +92,13 @@ export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstr
         { reason: 'storage-refused', service: 'billing-service', visited: outcome.visited },
         'Billing refused storage-service itself; the reconciliation stopped',
       );
-      return;
-    }
-    if (outcome.outage) {
-      // Billing is down for every organization: the run stopped before the one in hand.
+    } else if (outcome.outage) {
+      // Billing is down for every organization: the run stopped before the next one.
       this.logger.warn(
         { reason: 'circuit-open', service: 'billing-service', visited: outcome.visited },
         'Billing is unavailable; the reconciliation stopped and resumes on the next run',
       );
-      return;
-    }
-    if (outcome.failedOrganizationIds.length > 0 || outcome.anomalousOrganizationIds.length > 0) {
-      this.logger.warn(outcome, 'Storage entitlement reconciliation passed organizations over');
-    } else if (outcome.applied > 0 || outcome.interrupted) {
+    } else if (!passedOver && (outcome.applied > 0 || outcome.interrupted)) {
       this.logger.log(outcome, 'Storage entitlements reconciled');
     }
   }

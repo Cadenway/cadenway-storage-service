@@ -161,9 +161,10 @@ issuer `storage-service` with its own `system` actor and the organization claim
 - **Deadline.** A run takes no new organization after 240 s, well inside the expiry; the same signal
   reaches the Billing call in flight, whose per-call timeout (2 s) the internal client enforces.
 - **Billing's answers.** The reconciliation has its own internal client and circuit breaker, whose
-  `fetch` reads each answer whole inside the call, so the client's per-call timeout covers a body
-  that stalls and its breaker counts it; an answer over 64 KiB, which the contract never gives, is a
-  `502`. A `503` whose problem code is `billing.*` (`billing.unavailable`: Billing cannot establish
+  `fetch` reads each `2xx` answer whole inside the call, so the client's per-call timeout covers a
+  body that stalls and its breaker counts it; an answer over 64 KiB, which the contract never gives,
+  is a `502`. Any other answer but the `503` below, a `401` or a `403` included, reaches the client
+  untouched. A `503` whose problem code is `billing.*` (`billing.unavailable`: Billing cannot establish
   that organization's state) is relayed to that client as a `409`, so an answer about one
   organization never opens the breaker nor is retried; only its first 8 KiB are read, and a larger
   one stays a plain `503`. A stall, a lost connection or another server error still counts. An
@@ -173,20 +174,26 @@ issuer `storage-service` with its own `system` actor and the organization claim
 - **Run-wide answers.** Two answers hold for every organization and stop the run at once, before
   the organization in hand, which the cursor does not pass and whose retry is not charged:
   - **an open circuit breaker** (`upstream.circuit-open`, Billing was not asked): one `warn`
-    (`reason: circuit-open`); the next run resumes at the first organization left unchecked;
+    (`reason: circuit-open`); the next run resumes at the first organization left unchecked. When
+    the request of the organization in hand opened it (its half-open trial or first attempt failed,
+    and the retry met the reopened breaker: the wrapped `fetch` counts the requests sent), that
+    organization is charged a failure, retried as any other, and the run stops before the next one,
+    so a failing organization never pins the run;
   - **Billing refusing Storage itself**: its token (`upstream.unauthorized`), or its issuer or actor
     (`403 auth.issuer-not-allowed`, `auth.actor-not-allowed`): one `error` (`reason: storage-refused`)
     with the service and the count only, never a token nor a body.
-    `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` (default `false`, in `.env.example` and
-    `deploy/compose.yaml`) schedules it; it then requires `BILLING_SERVICE_URL`
-    (`STORAGE_BILLING_SERVICE_URL` in cadenway-ops) and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK`,
-    the secret Ed25519 key Storage signs with as `storage-service`. Off, every replica removes the
-    persisted schedule at start-up (`JobScheduler.unschedule`, key `ten-minutes`), so no new run is
-    enqueued and no worker takes one; the kit offers no removal of the runs already queued, which wait
-    until their retention ends, or run once, harmlessly, when the switch is on again. **Before enabling
-    it**, cadenway-ops provisions both settings and billing-service trusts the public half of that key
-    for the issuer `storage-service`; until then Billing refuses the token and each run stops at once
-    with its `error`.
+
+  The per-organization `warn` of the organizations passed over before either is logged as well.
+  `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED` (default `false`, in `.env.example` and
+  `deploy/compose.yaml`) schedules it; it then requires `BILLING_SERVICE_URL`
+  (`STORAGE_BILLING_SERVICE_URL` in cadenway-ops) and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK`,
+  the secret Ed25519 key Storage signs with as `storage-service`. Off, every replica removes the
+  persisted schedule at start-up (`JobScheduler.unschedule`, key `ten-minutes`), so no new run is
+  enqueued and no worker takes one; the kit offers no removal of the runs already queued, which wait
+  until their retention ends, or run once, harmlessly, when the switch is on again. **Before enabling
+  it**, cadenway-ops provisions both settings and billing-service trusts the public half of that key
+  for the issuer `storage-service`; until then Billing refuses the token and each run stops at once
+  with its `error`.
 
 ## Invariants
 

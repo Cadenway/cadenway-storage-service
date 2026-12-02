@@ -6,8 +6,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EntitlementReconciliationState } from '../../../application/models/billing/entitlement-reconciliation-state.model.js';
 import { ReconcileStorageEntitlements } from '../../../application/use-cases/commands/attachment/reconcile-storage-entitlements/reconcile-storage-entitlements.use-case.js';
 import {
-  HttpBillingEntitlements,
+  BillingCalls,
   billingAnswersReadWithinTheCall,
+  HttpBillingEntitlements,
 } from './http-billing-entitlements.adapter.js';
 
 const ATELIER_NORD: string = '0190f1c0-a3c2-7000-8000-000000000001';
@@ -192,7 +193,11 @@ function organizationOf(init: RequestInit | undefined, organizations: readonly s
 }
 
 /** The reconciliation over organizations through client, with its state in memory. */
-function reconciliationThrough(client: InternalHttpClient, organizations: readonly string[]) {
+function reconciliationThrough(
+  client: InternalHttpClient,
+  organizations: readonly string[],
+  calls: BillingCalls = new BillingCalls(),
+) {
   const holder: { state: EntitlementReconciliationState; applied: string[] } = {
     state: { after: null, retries: [] },
     applied: [],
@@ -213,7 +218,7 @@ function reconciliationThrough(client: InternalHttpClient, organizations: readon
       listOrganizations: (after, limit) =>
         Promise.resolve(organizations.filter((id) => after === null || id > after).slice(0, limit)),
     },
-    new HttpBillingEntitlements(client),
+    new HttpBillingEntitlements(client, calls),
     {
       execute: vi.fn(({ organizationId }: { readonly organizationId: string }) => {
         holder.applied.push(organizationId);
@@ -263,6 +268,64 @@ describe('reconciliation through the real internal client', () => {
     await expect(reach(billingService)).resolves.toEqual([]);
   });
 
+  it('charges a call that reopens the half-open breaker to its organization, which never pins the run', async () => {
+    const [failing, next] = ids5() as [string, string];
+    const pages = [failing, next];
+    let mode: 'down' | 'failing-only' | 'up' = 'down';
+    const calls: string[] = [];
+    const billingAnswers: typeof fetch = (_input, init) => {
+      const organizationId = organizationOf(init, pages);
+      calls.push(organizationId);
+      const down = mode === 'down' || (mode === 'failing-only' && organizationId === failing);
+      return Promise.resolve(down ? new Response('Bad gateway', { status: 503 }) : json(200, FREE));
+    };
+    const sent = new BillingCalls();
+    const { holder, run } = reconciliationThrough(
+      await realClient(billingAnswersReadWithinTheCall(billingAnswers, sent), {
+        breakerThreshold: 2,
+        breakerHalfOpenAfterMs: 50,
+      }),
+      pages,
+      sent,
+    );
+
+    // Billing is down: the first organization fails twice, which opens the breaker; the second is
+    // not asked, nor charged.
+    await expect(run()).resolves.toMatchObject({ failedOrganizationIds: [failing], outage: true });
+    expect(holder.state.retries).toEqual([{ organizationId: failing, runsLeft: 3 }]);
+
+    // Half-open, its trial request fails and the retry meets the reopened breaker: the call is
+    // charged to that organization, and the run stops before the next one.
+    mode = 'failing-only';
+    calls.length = 0;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect(run()).resolves.toMatchObject({ failedOrganizationIds: [failing], outage: true });
+    expect(calls).toEqual([failing]);
+    expect(holder.state.retries).toEqual([{ organizationId: failing, runsLeft: 2 }]);
+
+    // Billing recovers: the next run reaches both.
+    mode = 'up';
+    calls.length = 0;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await expect(run()).resolves.toMatchObject({ applied: 2, outage: false });
+    expect(calls).toEqual([failing, next]);
+  });
+
+  it('passes a 401 and a 403 of Billing through untouched, which stop the run as a refusal of Storage', async () => {
+    const answers = [
+      () => new Response('', { status: 401 }),
+      () => problem(403, 'auth.issuer-not-allowed'),
+    ];
+    for (const answer of answers) {
+      const adapter = new HttpBillingEntitlements(
+        await realClient(billingAnswersReadWithinTheCall(() => Promise.resolve(answer()))),
+      );
+      await expect(adapter.find(ATELIER_NORD, signal())).resolves.toEqual({
+        snapshot: null,
+        failure: 'unauthorized',
+      });
+    }
+  });
   it('stops at an open breaker mid-page and resumes at the first unchecked organization', async () => {
     const pages = ids5();
     const [first, second] = pages as [string, string];
