@@ -25,6 +25,9 @@ export const ERASE_DELETED_ORGANIZATIONS_QUEUE: string = 'storage.erase-deleted-
 /** System-only queue for recovering missed deletions from organization-service's export. */
 export const RECOVER_DELETED_ORGANIZATIONS_QUEUE: string = 'storage.recover-deleted-organizations';
 
+/** System-only queue for erasing due import sources, at the latest 48 hours after their transfer. */
+export const CLEAN_IMPORT_SOURCES_QUEUE: string = 'storage.clean-import-sources';
+
 /** Queue declarations shared by the migrator and the application worker. */
 export const jobQueues: readonly JobQueueDeclaration[] = [
   {
@@ -111,6 +114,17 @@ export const jobQueues: readonly JobQueueDeclaration[] = [
     retryBackoff: true,
     retryDelayMaxSeconds: 600,
     expireInSeconds: 300,
+    retentionSeconds: 1_209_600,
+    deleteAfterSeconds: 604_800,
+    deadLetterRetentionSeconds: 1_209_600,
+  },
+  {
+    name: CLEAN_IMPORT_SOURCES_QUEUE,
+    retryLimit: 3,
+    retryDelaySeconds: 10,
+    retryBackoff: true,
+    retryDelayMaxSeconds: 300,
+    expireInSeconds: 900,
     retentionSeconds: 1_209_600,
     deleteAfterSeconds: 604_800,
     deadLetterRetentionSeconds: 1_209_600,

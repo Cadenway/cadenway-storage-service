@@ -4,8 +4,8 @@
 
 Owns the deletion state of each organization Storage heard of, the permanent tombstone of each
 organization deleted for good, the leased erasure of its data and the recovery of missed deletions.
-It owns no attachment or image record: Attachments and Profile Media fence and erase their own data
-through their public operations.
+It owns no attachment, image or import record: Attachments, Profile Media and Import sources fence
+and erase their own data through their public operations.
 
 ## Public entry points
 
@@ -62,9 +62,9 @@ and `evt.organization.deleted.v1`.
 - `organization.deleted.v1` is final and wins whatever was applied; a deletion found in the export
   carries no sequence and keeps the one applied. Once deleted, every later deletion event of the
   organization changes nothing, and the fences of Attachments and Profile Media drop every other
-  event of it.
-- The tombstone and both fences commit in one tenant transaction, joined by the public operations
-  of Attachments and Profile Media. The erasure starts ten minutes later, after every signed upload
+  event of it. The fence of Import sources refuses every later signing in it.
+- The tombstone and the three fences commit in one tenant transaction, joined by the public
+  operations of Attachments, Profile Media and Import sources. The erasure starts ten minutes later, after every signed upload
   (five minutes, fifteen more seconds for the local one-shot transfer) and object copy (ten
   seconds) admitted before the fence can have written, so nothing appears behind it.
 
@@ -76,7 +76,8 @@ which exists before its row, then read and write the row in the tenant transacti
 `storage.erase-deleted-organizations` (every minute in UTC, 900 s expiry) leases one due
 organization at a time in a system transaction (5 minute lease, `for update skip locked`), then runs
 its phases in order, each a sequence of bounded idempotent steps in the tenant context of the
-organization: `attachment-objects`, `intake-objects`, `logos`, `attachment-records`. After each step
+organization: `attachment-objects`, `intake-objects` (then the import sources), `logos`,
+`attachment-records`. After each step
 it saves the phase to resume and extends the lease by compare-and-set; a write under a lost lease
 changes nothing and stops that organization. A worker that stops leaves the organization to the
 next one once its lease ends, which resumes the saved phase. A failed step gives the organization
@@ -84,7 +85,7 @@ back after a one-minute backoff and the run goes on with the next one. Organizat
 turn ends after 20 steps or 60 seconds (the step in progress completes), and the organization goes
 back behind every other due one (claims order by `coalesce(leased_until, erase_after)`, the end of
 the last turn or the delay before the first, on the partial index of the same expression), so a large organization never takes every slot; a run takes at most 20 turns.
-Each step of Attachments and Profile Media saves its own progress per object or reservation and
+Each step of Attachments, Profile Media and Import sources saves its own progress per object or reservation and
 stays well inside the lease. `erased_at` marks the erasure complete. The erasure reads only
 `organization_deletions`: a recorded deletion is erased, and an interrupted erasure resumed, whether
 or not the export of organization-service answers.
@@ -102,6 +103,11 @@ goes on; the cursor moves past a page only once each of its tombstones is applie
 the list is full the run stops before the failed tombstone, whose page the next run reads again. Organization calls
 run outside any transaction.
 
+At every start-up, before the service accepts requests and whatever
+`STORAGE_ORGANIZATION_DELETION_ENABLED` says, `ReconcileImportSourceFences` pages through the
+organizations recorded as deleted (100 at a time) and confirms the import fence of each through the
+public `FenceOrganizationImportSources`, in its tenant context. A failure stops the start-up.
+
 ## Decisions
 
 - `STORAGE_ORGANIZATION_DELETION_ENABLED` (default `false`) subscribes the durables and schedules
@@ -110,7 +116,7 @@ run outside any transaction.
   organization-service trusts for the issuer `storage-service`. cadenway-ops grants the durables
   and `s3:GetBucketVersioning` before it is turned on. Without object storage, the erasure fails and
   retries: the service has no mode that proves nothing was ever stored.
-- One module orchestrates and the owners erase: Attachments and Profile Media keep their fences and
+- One module orchestrates and the owners erase: Attachments, Profile Media and Import sources keep their fences and
   their erasure rules, and this module calls them through consumer-owned ports bound in composition.
 - The bucket is the progress of the object phases and the tables that of the row phases, so no
   key cursor is persisted; only the phase is.

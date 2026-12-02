@@ -85,6 +85,13 @@
       "when": 1796201608258,
       "tag": "0011_organization_deletion",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796230686870,
+      "tag": "0012_import_sources",
+      "breakpoints": true
     }
   ]
 }

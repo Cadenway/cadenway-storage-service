@@ -5,17 +5,21 @@ import type { FactoryProvider } from '@nestjs/common';
 import type { AppConfig } from '../../../../../../config/app-config.js';
 import type { OrganizationDataEraser } from '../../../../application/ports/outbound/storage/deletion/organization-data-eraser.port.js';
 import type { OrganizationDataFence } from '../../../../application/ports/outbound/storage/deletion/organization-data-fence.port.js';
+import type { OrganizationImportFence } from '../../../../application/ports/outbound/storage/deletion/organization-import-fence.port.js';
 import { ApplyOrganizationDeletion } from '../../../../application/use-cases/commands/deletion/apply-organization-deletion/apply-organization-deletion.use-case.js';
 import { EraseDeletedOrganizations } from '../../../../application/use-cases/commands/deletion/erase-deleted-organizations/erase-deleted-organizations.use-case.js';
 import { RecordOrganizationDeletionTransition } from '../../../../application/use-cases/commands/deletion/record-organization-deletion-transition/record-organization-deletion-transition.use-case.js';
+import { ReconcileImportSourceFences } from '../../../../application/use-cases/commands/deletion/reconcile-import-source-fences/reconcile-import-source-fences.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/deletion/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { HttpDeletedOrganizations } from '../../../../infrastructure/adapters/organization/http-deleted-organizations.adapter.js';
+import { DrizzleDeletedOrganizationList } from '../../../../infrastructure/persistence/drizzle/repositories/deletion/drizzle-deleted-organization-list.repository.js';
 import { DrizzleOrganizationErasureQueue } from '../../../../infrastructure/persistence/drizzle/repositories/deletion/drizzle-organization-erasure-queue.repository.js';
 import { DrizzleRecoveryCursor } from '../../../../infrastructure/persistence/drizzle/repositories/deletion/drizzle-recovery-cursor.repository.js';
 import { DrizzleOrganizationDeletionUnitOfWork } from '../../../../infrastructure/persistence/drizzle/transactions/deletion/drizzle-organization-deletion.unit-of-work.js';
 import {
   ORGANIZATION_DATA_ERASER,
   ORGANIZATION_DATA_FENCE,
+  ORGANIZATION_IMPORT_FENCE,
 } from '../../../tokens/deletion/organization-deletion.token.js';
 
 /** Binds the deletion operations to their tenant and system stores. */
@@ -47,6 +51,15 @@ export const organizationDeletionUseCaseProviders: readonly FactoryProvider[] = 
       new EraseDeletedOrganizations(new DrizzleOrganizationErasureQueue(system), data, {
         now: () => new Date(),
       }),
+  },
+  {
+    provide: ReconcileImportSourceFences,
+    inject: [SystemTransactionRunner, ORGANIZATION_IMPORT_FENCE],
+    useFactory: (
+      system: SystemTransactionRunner,
+      importFence: OrganizationImportFence,
+    ): ReconcileImportSourceFences =>
+      new ReconcileImportSourceFences(new DrizzleDeletedOrganizationList(system), importFence),
   },
   {
     // Built with the client of organization-service signed as `storage-service` whenever

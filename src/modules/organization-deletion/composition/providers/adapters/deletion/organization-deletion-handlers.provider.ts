@@ -9,6 +9,8 @@ import { EraseDeletedOrganizations } from '../../../../application/use-cases/com
 import { RecordOrganizationDeletionTransition } from '../../../../application/use-cases/commands/deletion/record-organization-deletion-transition/record-organization-deletion-transition.use-case.js';
 import { RecoverDeletedOrganizations } from '../../../../application/use-cases/commands/deletion/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { EraseDeletedOrganizationsHandler } from '../../../../presentation/jobs/handlers/deletion/erase-deleted-organizations.handler.js';
+import { ReconcileImportSourceFences } from '../../../../application/use-cases/commands/deletion/reconcile-import-source-fences/reconcile-import-source-fences.use-case.js';
+import { ReconcileImportSourceFencesHandler } from '../../../../presentation/jobs/handlers/deletion/reconcile-import-source-fences.handler.js';
 import { RecoverDeletedOrganizationsHandler } from '../../../../presentation/jobs/handlers/deletion/recover-deleted-organizations.handler.js';
 import { OrganizationDeletionEventsHandler } from '../../../../presentation/messaging/handlers/organization/organization-deletion-events.handler.js';
 
@@ -83,3 +85,12 @@ export function recoverDeletedOrganizationsHandlerProvider(
       ),
   };
 }
+
+/** Confirms at start-up the import fence of every organization recorded as deleted. */
+export const reconcileImportSourceFencesHandlerProvider: FactoryProvider<ReconcileImportSourceFencesHandler> =
+  {
+    provide: ReconcileImportSourceFencesHandler,
+    inject: [ReconcileImportSourceFences],
+    useFactory: (reconcile: ReconcileImportSourceFences): ReconcileImportSourceFencesHandler =>
+      new ReconcileImportSourceFencesHandler(reconcile),
+  };

@@ -24,6 +24,7 @@ import sharp from 'sharp';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { ProfileMediaImageProcessor } from '../../../../profile-media/infrastructure/adapters/image-processing/profile-media-image-processor.adapter.js';
+import { S3ImportSourceObjects } from '../../../../import-sources/infrastructure/adapters/object-storage/s3-import-source-objects.adapter.js';
 import { S3ProfileMediaObjects } from '../../../../profile-media/infrastructure/adapters/object-storage/s3-profile-media-objects.adapter.js';
 import type { UploadCapability } from '../../../application/models/attachment/upload-capability.model.js';
 import { S3AttachmentObjectStore } from './s3-attachment-object-store.adapter.js';
@@ -70,6 +71,7 @@ describe('Garage-backed attachment transfers', () => {
   let directory: string | undefined;
   let store: S3AttachmentObjectStore | undefined;
   let profileStore: S3ProfileMediaObjects | undefined;
+  let importStore: S3ImportSourceObjects | undefined;
   let client: S3Client | undefined;
   let endpoint = '';
   let started = false;
@@ -165,6 +167,7 @@ describe('Garage-backed attachment transfers', () => {
     client = new S3Client(configurationS3);
     store = new S3AttachmentObjectStore(BUCKET, configurationS3, endpoint);
     profileStore = new S3ProfileMediaObjects(BUCKET, configurationS3, endpoint);
+    importStore = new S3ImportSourceObjects(BUCKET, configurationS3, endpoint);
     await vi.waitFor(
       async () => {
         await client?.send(new HeadBucketCommand({ Bucket: BUCKET }));
@@ -191,6 +194,7 @@ describe('Garage-backed attachment transfers', () => {
   afterAll(() => {
     store?.onModuleDestroy();
     profileStore?.onModuleDestroy();
+    importStore?.onModuleDestroy();
     client?.destroy();
     try {
       if (started)
@@ -487,6 +491,98 @@ describe('Garage-backed attachment transfers', () => {
       sizeBytes: LIMIT,
       contentType: 'image/png',
       verifiedContentType: 'image/png',
+    });
+  });
+
+  it('signs an exact-length import transfer, publishes only verified bytes and erases them', async () => {
+    if (importStore === undefined || client === undefined) {
+      throw new Error('Garage was not initialized');
+    }
+    const uploadId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f70';
+    const stagingKey = `import-sources/staging/${ORGANIZATION}/${uploadId}`;
+    const storedKey = `import-sources/stored/${ORGANIZATION}/${uploadId}`;
+    const csv = Buffer.from('Key,Summary,Sprint\nCAD-482,Atelier Nord,Sprint 14\n');
+    const source = {
+      organizationId: ORGANIZATION,
+      uploadId,
+      contentType: 'text/csv',
+      sizeBytes: csv.length,
+    };
+    await importStore.verifyErasureAccess();
+    const now = new Date();
+    const capability = await importStore.sign({
+      ...source,
+      expiresAt: new Date(now.getTime() + 120_000),
+      now,
+    });
+    expect(capability.fields).toMatchObject({ key: stagingKey, 'Content-Type': 'text/csv' });
+    const signal = new AbortController().signal;
+    await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'missing' });
+
+    // The hosted policy accepts exactly the declared length.
+    expect(
+      (await upload(capability, csv.subarray(0, csv.length - 1))).status,
+    ).toBeGreaterThanOrEqual(400);
+    expect(
+      (await upload(capability, new Uint8Array(csv.length + 1))).status,
+    ).toBeGreaterThanOrEqual(400);
+
+    // Rejected first transfers publish nothing; the corrected one under the same grant passes.
+    const binary = Buffer.alloc(csv.length, 0x41);
+    binary[3] = 0;
+    expect((await upload(capability, binary)).status).toBe(204);
+    await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
+    const json = Buffer.from(`[${' '.repeat(csv.length - 2)}]`);
+    expect((await upload(capability, json)).status).toBe(204);
+    await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
+    await expect(
+      client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: storedKey })),
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } });
+    expect((await upload(capability, csv)).status).toBe(204);
+    const promoted = await importStore.promote(source, signal);
+    if (promoted.status !== 'stored') throw new Error('The import file was not published');
+
+    const read = async (etag: string): Promise<Buffer> => {
+      const content = await importStore?.open({ ...source, etag }, signal);
+      if (content === undefined) throw new Error('The import file was not opened');
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of content.chunks) chunks.push(chunk);
+      return Buffer.concat(chunks);
+    };
+    expect(await read(promoted.etag)).toEqual(csv);
+    // A form submitted again before its expiry never changes the bytes task-service reads.
+    const replaced = Buffer.from(csv.toString('utf8').replace('Atelier Nord', 'Atelier Sud.'));
+    expect(replaced.length).toBe(csv.length);
+    expect((await upload(capability, replaced)).status).toBe(204);
+    await expect(importStore.promote(source, signal)).resolves.toEqual(promoted);
+    expect(await read(promoted.etag)).toEqual(csv);
+
+    await importStore.erase({ organizationId: ORGANIZATION, uploadId }, signal);
+    await importStore.erase({ organizationId: ORGANIZATION, uploadId }, signal);
+    for (const key of [stagingKey, storedKey]) {
+      await expect(
+        client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })),
+      ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } });
+    }
+    await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'missing' });
+
+    // The erasure of a deleted organization empties both of its prefixes.
+    const other = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f71';
+    const otherGrant = await importStore.sign({
+      ...source,
+      uploadId: other,
+      expiresAt: new Date(Date.now() + 120_000),
+      now: new Date(),
+    });
+    expect((await upload(otherGrant, csv)).status).toBe(204);
+    await importStore.promote({ ...source, uploadId: other }, signal);
+    let done = false;
+    for (let step = 0; step < 5 && !done; step += 1) {
+      done = await importStore.eraseOrganization(ORGANIZATION, signal);
+    }
+    expect(done).toBe(true);
+    await expect(importStore.promote({ ...source, uploadId: other }, signal)).resolves.toEqual({
+      status: 'missing',
     });
   });
 });

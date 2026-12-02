@@ -12,7 +12,6 @@ import {
   type HeadObjectCommandOutput,
   type S3ClientConfig,
 } from '@aws-sdk/client-s3';
-import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { context } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
@@ -28,6 +27,7 @@ import {
   readS3BucketVersioning,
   restoreProofKey,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
+import { signStagingUpload } from '../../../../../infrastructure/object-storage/staging-upload-grant.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { AttachmentObjectPage } from '../../../application/models/attachment/attachment-object-page.model.js';
 import type { AttachmentObjectRetention } from '../../../application/models/attachment/attachment-object-retention.model.js';
@@ -144,24 +144,6 @@ function objectVersion(head: HeadObjectCommandOutput): string {
     throw new AttachmentObjectStorageError();
   }
   return head.ETag;
-}
-
-function policyExpiry(fields: Readonly<Record<string, string>>, limit: number): string {
-  if (fields.Policy === undefined) throw new AttachmentObjectStorageError();
-  const policy: unknown = JSON.parse(Buffer.from(fields.Policy, 'base64').toString('utf8'));
-  if (
-    typeof policy !== 'object' ||
-    policy === null ||
-    !('expiration' in policy) ||
-    typeof policy.expiration !== 'string'
-  ) {
-    throw new AttachmentObjectStorageError();
-  }
-  const expiration = Date.parse(policy.expiration);
-  if (!Number.isFinite(expiration) || expiration <= Date.now() || expiration > limit) {
-    throw new AttachmentObjectStorageError();
-  }
-  return new Date(expiration).toISOString();
 }
 
 function downloadDisposition(fileName: string): string {
@@ -417,37 +399,19 @@ export class S3AttachmentObjectStore
     input: Parameters<AttachmentObjectStore['signUpload']>[0],
   ): Promise<UploadCapability> {
     requireReservedSize(input.sizeBytes);
-    const limit = input.expiresAt.getTime();
-    const now = Date.now();
-    const seconds = Math.min(CAPABILITY_SECONDS, Math.floor((limit - now) / 1_000));
-    if (!Number.isFinite(seconds) || seconds < 1) throw new AttachmentObjectStorageError();
     try {
-      if (this.transferTickets !== undefined) {
-        const expiresAt = new Date(Math.floor(now / 1_000) * 1_000 + seconds * 1_000).toISOString();
-        return {
-          id: input.attachmentId,
-          ...this.transferTickets.issue({
-            key: input.stagingKey,
-            sizeBytes: input.sizeBytes,
-            contentType: input.contentType,
-            expiresAt,
-          }),
-        };
-      }
-      const signed = await createPresignedPost(this.browser, {
-        Bucket: this.bucket,
-        Key: input.stagingKey,
-        Fields: { 'Content-Type': input.contentType },
-        Conditions: [['content-length-range', 1, input.sizeBytes]],
-        Expires: seconds,
+      const grant = await signStagingUpload({
+        browser: this.browser,
+        bucket: this.bucket,
+        key: input.stagingKey,
+        contentType: input.contentType,
+        sizeBytes: input.sizeBytes,
+        expiresAt: input.expiresAt,
+        now: new Date(),
+        maxSeconds: CAPABILITY_SECONDS,
+        tickets: this.transferTickets,
       });
-      return {
-        id: input.attachmentId,
-        method: 'POST',
-        url: signed.url,
-        fields: signed.fields,
-        expiresAt: policyExpiry(signed.fields, limit),
-      };
+      return { id: input.attachmentId, ...grant };
     } catch {
       throw new AttachmentObjectStorageError();
     }

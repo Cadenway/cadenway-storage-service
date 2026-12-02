@@ -4,7 +4,7 @@
  */
 export interface OrganizationDataFence {
   // #region Methods
-  /** Fences the attachments and the logo of the organization; idempotent. */
+  /** Fences the attachments, the logo and the import sources of the organization; idempotent. */
   fence(organizationId: string): Promise<void>;
   // #endregion
 }

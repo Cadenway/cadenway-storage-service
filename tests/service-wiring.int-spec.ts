@@ -36,6 +36,7 @@ import { z } from 'zod';
 import { AppModule } from '../src/app.module.js';
 import { appConfigSchema, uploadTransferPath } from '../src/config/app-config.js';
 import {
+  CLEAN_IMPORT_SOURCES_QUEUE,
   ERASE_DELETED_ORGANIZATIONS_QUEUE,
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
@@ -101,6 +102,26 @@ import { EraseDeletedOrganizations } from '../src/modules/organization-deletion/
 import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/deletion/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { DrizzleOrganizationErasureQueue } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/deletion/drizzle-organization-erasure-queue.repository.js';
 import { EraseOrganizationLogo } from '../src/modules/profile-media/application/use-cases/commands/media/erase-organization-logo/erase-organization-logo.use-case.js';
+import type { ImportSourceObjects } from '../src/modules/import-sources/application/ports/outbound/object-storage/source/import-source-objects.port.js';
+import { CleanImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/clean-import-sources/clean-import-sources.use-case.js';
+import { DeleteImportSource } from '../src/modules/import-sources/application/use-cases/commands/source/delete-import-source/delete-import-source.use-case.js';
+import { SignImportSourceTransfer } from '../src/modules/import-sources/application/use-cases/commands/source/sign-import-source-transfer/sign-import-source-transfer.use-case.js';
+import { ReadImportSource } from '../src/modules/import-sources/application/use-cases/queries/source/read-import-source/read-import-source.use-case.js';
+import { ImportSourceError } from '../src/modules/import-sources/domain/errors/source/import-source.error.js';
+import { AesImportSourceReceiptCipher } from '../src/modules/import-sources/infrastructure/adapters/crypto/aes-import-source-receipt-cipher.adapter.js';
+import { EraseOrganizationImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/erase-organization-import-sources/erase-organization-import-sources.use-case.js';
+import { FenceOrganizationImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/fence-organization-import-sources/fence-organization-import-sources.use-case.js';
+import { EraseFencedOrganizations } from '../src/modules/import-sources/application/use-cases/commands/source/erase-fenced-organizations/erase-fenced-organizations.use-case.js';
+import { ImportSourceUnavailable } from '../src/modules/import-sources/application/models/source/import-source-unavailable.model.js';
+import { DrizzleImportSourceFenceQueue } from '../src/modules/import-sources/infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-fence-queue.repository.js';
+import { ReconcileImportSourceFencesHandler } from '../src/modules/organization-deletion/presentation/jobs/handlers/deletion/reconcile-import-source-fences.handler.js';
+import { organizationDeletions } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/schemas/deletion/organization-deletions.schema.js';
+import { DrizzleImportSourceCleanup } from '../src/modules/import-sources/infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-cleanup.repository.js';
+import {
+  importSourceOrganizationFences,
+  importSources,
+} from '../src/modules/import-sources/infrastructure/persistence/drizzle/schemas/source/import-sources.schema.js';
+import { DrizzleImportSourceUnitOfWork } from '../src/modules/import-sources/infrastructure/persistence/drizzle/transactions/source/drizzle-import-source.unit-of-work.js';
 import { DrizzleProfileMediaOrganizationErasure } from '../src/modules/profile-media/infrastructure/persistence/drizzle/repositories/media/drizzle-profile-media-organization-erasure.repository.js';
 
 // The service as main.ts assembles it, on a disposable PostgreSQL and NATS.
@@ -167,11 +188,13 @@ const serviceTables = [
   ...attachmentTables,
   ...platformTables,
   ...profileTables,
+  'import_source_organization_fences',
+  'import_sources',
   'organization_deletion_cursors',
   'organization_deletions',
   'upload_transfer_uses',
 ].sort();
-const appliedMigrations = 12;
+const appliedMigrations = 13;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -574,6 +597,7 @@ describe('storage-service wiring', () => {
 
   it('provisions all scheduled cleanup queues with the migrator', async () => {
     const expected = [
+      CLEAN_IMPORT_SOURCES_QUEUE,
       ERASE_DELETED_ORGANIZATIONS_QUEUE,
       PURGE_UPLOAD_RECEIPTS_QUEUE,
       RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
@@ -2335,6 +2359,565 @@ describe('storage-service wiring', () => {
         ),
       ).rejects.toMatchObject({ code: '23514' });
     }
+  });
+
+  describe('import sources', () => {
+    // An organization of its own, whose attachment usage no other scenario changes.
+    const importOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f01';
+    const deletedOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f02';
+    const upgradedOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f03';
+    const signal = new AbortController().signal;
+    const clock = {
+      now: () => new Date(),
+      sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    };
+    const etag = '"fixture-generation"';
+    let sequence = 0x60;
+
+    function nextUploadId(): string {
+      sequence += 1;
+      return `019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f${sequence.toString(16).padStart(2, '0')}`;
+    }
+
+    function fixtures() {
+      const tenant: TenantTransactionRunner = service().get(TenantTransactionRunner);
+      const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+      const work = new DrizzleImportSourceUnitOfWork(
+        tenant,
+        new AesImportSourceReceiptCipher({
+          activeKeyId: 'fixture',
+          keys: [{ id: 'fixture', key: randomBytes(32).toString('base64url') }],
+        }),
+      );
+      const sign = vi.fn<ImportSourceObjects['sign']>((input) =>
+        Promise.resolve({
+          uploadId: input.uploadId,
+          method: 'POST',
+          url: 'https://files.example.test/cadenway',
+          fields: { ticket: `fixture-ticket-${randomBytes(4).toString('hex')}` },
+          expiresAt: input.expiresAt.toISOString(),
+        }),
+      );
+      const promote = vi
+        .fn<ImportSourceObjects['promote']>()
+        .mockResolvedValue({ status: 'stored', etag });
+      const erase = vi.fn<ImportSourceObjects['erase']>().mockResolvedValue(undefined);
+      const eraseOrganization = vi
+        .fn<ImportSourceObjects['eraseOrganization']>()
+        .mockResolvedValue(true);
+      const objects: ImportSourceObjects = {
+        verifyErasureAccess: () => Promise.resolve(),
+        sign,
+        promote,
+        open: vi.fn<ImportSourceObjects['open']>().mockResolvedValue({
+          sizeBytes: 2_457_600,
+          chunks: (async function* () {
+            yield await Promise.resolve(Buffer.alloc(0));
+          })(),
+          cancel: () => undefined,
+        }),
+        erase,
+        eraseOrganization,
+      };
+      return {
+        tenant,
+        system,
+        work,
+        objects,
+        sign,
+        promote,
+        erase,
+        eraseOrganization,
+        signTransfer: new SignImportSourceTransfer(work, objects, clock),
+        read: new ReadImportSource(work, objects, clock),
+        remove: new DeleteImportSource(work, objects, clock),
+        cleanup: new DrizzleImportSourceCleanup(system),
+      };
+    }
+
+    function declaration(uploadId: string, organizationId = importOrganizationId) {
+      return {
+        organizationId,
+        uploadId,
+        uploaderUserId: camilleMartinId,
+        fileName: 'atelier-nord.json',
+        contentType: 'application/json',
+        sizeBytes: 2_457_600,
+        expiresAt: new Date(Math.floor(Date.now() / 1_000) * 1_000 + 240_000),
+      };
+    }
+
+    function asUploader<T>(organizationId: string, run: () => Promise<T>): Promise<T> {
+      return runWithOrganizationContext(memberOf(organizationId), run);
+    }
+
+    function asTaskService<T>(organizationId: string, run: () => Promise<T>): Promise<T> {
+      return runWithOrganizationContext(
+        { organizationId, actor: { type: 'system', id: 'task-service' }, role: null, scopes: [] },
+        run,
+      );
+    }
+
+    async function refusal(operation: Promise<unknown>): Promise<string> {
+      try {
+        await operation;
+      } catch (error) {
+        if (error instanceof ImportSourceError) return error.reason;
+        throw error;
+      }
+      return 'accepted';
+    }
+
+    async function rows(system: SystemTransactionRunner, uploadId: string) {
+      return system.run(({ db }) =>
+        db.select().from(importSources).where(eq(importSources.uploadId, uploadId)),
+      );
+    }
+
+    afterAll(async () => {
+      const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+      await system.run(async ({ db }) => {
+        for (const organizationId of [
+          importOrganizationId,
+          deletedOrganizationId,
+          upgradedOrganizationId,
+        ]) {
+          await db.delete(importSources).where(eq(importSources.organizationId, organizationId));
+          await db
+            .delete(importSourceOrganizationFences)
+            .where(eq(importSourceOrganizationFences.organizationId, organizationId));
+        }
+      });
+    });
+
+    it('replays the sealed grant per organization and counts the source in no quota', async () => {
+      const { tenant, system, signTransfer, read, promote } = fixtures();
+      const uploadId = nextUploadId();
+      const declared = declaration(uploadId);
+
+      // Two equivalent signings in parallel answer the same original grant.
+      const [first, second] = await asUploader(importOrganizationId, () =>
+        Promise.all([signTransfer.execute(declared), signTransfer.execute(declared)]),
+      );
+      expect(second).toEqual(first);
+      expect(await asUploader(importOrganizationId, () => signTransfer.execute(declared))).toEqual(
+        first,
+      );
+      expect(
+        await refusal(
+          asUploader(importOrganizationId, () =>
+            signTransfer.execute({ ...declared, sizeBytes: 2_457_601 }),
+          ),
+        ),
+      ).toBe('key-reused');
+
+      // The signed fields are stored encrypted only.
+      const [stored] = await rows(system, uploadId);
+      expect(stored?.ciphertext?.toString('utf8')).not.toContain('fixture-ticket');
+
+      // Another organization neither sees nor reads the source.
+      expect(
+        await asUploader(otherOrganizationId, () =>
+          tenant.run(({ db }) => db.select().from(importSources)),
+        ),
+      ).toEqual([]);
+      expect(
+        await refusal(
+          asTaskService(otherOrganizationId, () =>
+            read.execute({ organizationId: otherOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('not-found');
+
+      // A rejected first transfer publishes nothing; the corrected one is published once.
+      promote.mockResolvedValueOnce({ status: 'mismatch' });
+      expect(
+        await refusal(
+          asTaskService(importOrganizationId, () =>
+            read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('upload-metadata-mismatch');
+      expect((await rows(system, uploadId))[0]).toMatchObject({
+        status: 'pending',
+        storedEtag: null,
+        promotionStartedAt: null,
+      });
+      await asTaskService(importOrganizationId, () =>
+        read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await asTaskService(importOrganizationId, () =>
+        read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      expect(promote).toHaveBeenCalledTimes(2);
+      expect((await rows(system, uploadId))[0]).toMatchObject({
+        status: 'stored',
+        storedEtag: etag,
+        promotionStartedAt: null,
+      });
+
+      // The source counts toward no quota and appears in no Billing usage snapshot.
+      expect(
+        await asUploader(importOrganizationId, () =>
+          tenant.run((scope) =>
+            new DrizzleAttachmentTransaction(
+              scope,
+              importOrganizationId,
+              vi.fn(),
+              undefined,
+            ).lockAndReadStorageAdmission(true),
+          ),
+        ),
+      ).toMatchObject({ usedBytes: 0n });
+      expect(
+        await asTaskService(importOrganizationId, () =>
+          new DrizzleBillingAttachmentUsageReader(tenant).read(importOrganizationId, null, 101),
+        ),
+      ).toMatchObject({ items: [] });
+    });
+
+    it('refuses the first signing after a deletion, in either order and concurrently', async () => {
+      const { system, signTransfer, remove, erase, sign } = fixtures();
+
+      // Deletion first: a tombstone refuses the delayed first signing.
+      const deletedFirst = nextUploadId();
+      await expect(
+        asTaskService(importOrganizationId, () =>
+          remove.execute({ organizationId: importOrganizationId, uploadId: deletedFirst, signal }),
+        ),
+      ).resolves.toEqual({ found: false });
+      expect(
+        await refusal(
+          asUploader(importOrganizationId, () => signTransfer.execute(declaration(deletedFirst))),
+        ),
+      ).toBe('upload-expired');
+      expect(sign).not.toHaveBeenCalled();
+      expect(erase).not.toHaveBeenCalled();
+      expect((await rows(system, deletedFirst))[0]).toMatchObject({
+        status: 'deleted',
+        uploaderUserId: null,
+      });
+
+      // Signing first: the deletion fences the source and erases its objects.
+      const signedFirst = nextUploadId();
+      await asUploader(importOrganizationId, () => signTransfer.execute(declaration(signedFirst)));
+      await expect(
+        asTaskService(importOrganizationId, () =>
+          remove.execute({ organizationId: importOrganizationId, uploadId: signedFirst, signal }),
+        ),
+      ).resolves.toEqual({ found: true });
+      expect(erase).toHaveBeenCalledExactlyOnceWith(
+        { organizationId: importOrganizationId, uploadId: signedFirst },
+        signal,
+      );
+      expect(
+        await refusal(
+          asUploader(importOrganizationId, () => signTransfer.execute(declaration(signedFirst))),
+        ),
+      ).toBe('upload-expired');
+
+      // Concurrently: whichever commits first, no grant survives the deletion.
+      for (let round = 0; round < 5; round += 1) {
+        const raced = nextUploadId();
+        const [signed, deleted] = await Promise.allSettled([
+          asUploader(importOrganizationId, () => signTransfer.execute(declaration(raced))),
+          asTaskService(importOrganizationId, () =>
+            remove.execute({ organizationId: importOrganizationId, uploadId: raced, signal }),
+          ),
+        ]);
+        expect(deleted.status).toBe('fulfilled');
+        const found = deleted.status === 'fulfilled' && deleted.value.found;
+        if (signed.status === 'fulfilled') {
+          expect(found).toBe(true);
+        } else {
+          expect(signed.reason).toMatchObject({ reason: 'upload-expired' });
+          expect(found).toBe(false);
+        }
+        expect((await rows(system, raced))[0]?.status).toBe('deleted');
+        expect(
+          await refusal(
+            asUploader(importOrganizationId, () => signTransfer.execute(declaration(raced))),
+          ),
+        ).toBe('upload-expired');
+      }
+    });
+
+    it('gives a promotion one owner across two reads, a deletion and a cleanup', async () => {
+      const { system, signTransfer, read, remove, promote, erase, cleanup, objects } = fixtures();
+      const uploadId = nextUploadId();
+      await asUploader(importOrganizationId, () => signTransfer.execute(declaration(uploadId)));
+      const due = (): Promise<unknown> =>
+        system.run(({ db }) =>
+          db
+            .update(importSources)
+            .set({ cleanupAfter: new Date(Date.now() - 1_000) })
+            .where(eq(importSources.uploadId, uploadId)),
+        );
+
+      // Read A claims the promotion in a committed transaction and blocks in its copy.
+      let finishCopy: () => void = () => undefined;
+      const copying = new Promise<void>((resolve) => {
+        finishCopy = resolve;
+      });
+      let copyStarted: () => void = () => undefined;
+      const started = new Promise<void>((resolve) => {
+        copyStarted = resolve;
+      });
+      promote.mockImplementationOnce(async () => {
+        copyStarted();
+        await copying;
+        return { status: 'stored', etag };
+      });
+      const readA = asTaskService(importOrganizationId, () =>
+        read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await started;
+      const [claimed] = await rows(system, uploadId);
+      expect(claimed?.promotionToken).not.toBeNull();
+
+      // Read B finds the live claim and waits instead of copying or clearing it.
+      const readB = asTaskService(importOrganizationId, () =>
+        read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(promote).toHaveBeenCalledOnce();
+      expect((await rows(system, uploadId))[0]?.promotionToken).toBe(claimed?.promotionToken);
+
+      // The deletion lands during the copy; the cleanup never takes the claimed source.
+      await asTaskService(importOrganizationId, () =>
+        remove.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await due();
+      expect(await cleanup.claim(20, 300_000)).toEqual([]);
+
+      // A's copy ends: A releases its own claim and publishes nothing; B sees the deletion.
+      finishCopy();
+      expect(await refusal(readA)).toBe('not-found');
+      expect(await refusal(readB)).toBe('not-found');
+      expect((await rows(system, uploadId))[0]).toMatchObject({
+        status: 'deleted',
+        storedEtag: null,
+        promotionToken: null,
+      });
+
+      // The cleanup then erases both keys and forgets the source.
+      erase.mockClear();
+      await due();
+      await expect(new CleanImportSources(cleanup, objects).execute({ signal })).resolves.toEqual({
+        erased: 1,
+        failures: 0,
+      });
+      expect(erase).toHaveBeenCalledExactlyOnceWith(
+        { organizationId: importOrganizationId, uploadId },
+        signal,
+      );
+      expect(await rows(system, uploadId)).toEqual([]);
+    });
+
+    it('keeps an ambiguous promotion until its lease has passed, then cleans up both keys', async () => {
+      const { system, signTransfer, read, remove, promote, erase, cleanup, objects } = fixtures();
+      const uploadId = nextUploadId();
+      await asUploader(importOrganizationId, () => signTransfer.execute(declaration(uploadId)));
+      promote.mockRejectedValueOnce(new ImportSourceUnavailable());
+      await expect(
+        asTaskService(importOrganizationId, () =>
+          read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+        ),
+      ).rejects.toBeInstanceOf(ImportSourceUnavailable);
+      const [ambiguous] = await rows(system, uploadId);
+      expect(ambiguous?.promotionToken).not.toBeNull();
+      await asTaskService(importOrganizationId, () =>
+        remove.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      const due = (): Promise<unknown> =>
+        system.run(({ db }) =>
+          db
+            .update(importSources)
+            .set({ cleanupAfter: new Date(Date.now() - 1_000) })
+            .where(eq(importSources.uploadId, uploadId)),
+        );
+      await due();
+      expect(await cleanup.claim(20, 300_000)).toEqual([]);
+
+      await system.run(({ db }) =>
+        db
+          .update(importSources)
+          .set({ promotionStartedAt: new Date(Date.now() - 180_000) })
+          .where(eq(importSources.uploadId, uploadId)),
+      );
+      const [lease] = await cleanup.claim(20, 300_000);
+      if (lease === undefined) throw new Error('The settled source was not claimed.');
+      expect(lease.leasedUntil.getTime()).toBeGreaterThan(Date.now() + 290_000);
+      expect(
+        await cleanup.forget({ ...lease, leasedUntil: new Date(lease.leasedUntil.getTime() + 1) }),
+      ).toBe(false);
+      erase.mockClear();
+      await due();
+      await expect(new CleanImportSources(cleanup, objects).execute({ signal })).resolves.toEqual({
+        erased: 1,
+        failures: 0,
+      });
+      expect(erase).toHaveBeenCalledOnce();
+      expect(await rows(system, uploadId)).toEqual([]);
+    });
+
+    it('fences and erases the import sources of an organization deleted for good', async () => {
+      const { system, work, signTransfer, read, eraseOrganization, objects } = fixtures();
+      const uploadId = nextUploadId();
+      await asUploader(deletedOrganizationId, () =>
+        signTransfer.execute(declaration(uploadId, deletedOrganizationId)),
+      );
+      const asDeletion = <T>(run: () => Promise<T>): Promise<T> =>
+        runWithOrganizationContext(
+          {
+            organizationId: deletedOrganizationId,
+            actor: { type: 'system', id: null },
+            role: null,
+            scopes: [],
+          },
+          run,
+        );
+
+      await asDeletion(() =>
+        new FenceOrganizationImportSources(work, clock).execute({
+          organizationId: deletedOrganizationId,
+        }),
+      );
+      expect((await rows(system, uploadId))[0]?.status).toBe('deleted');
+      expect(
+        await refusal(
+          asUploader(deletedOrganizationId, () =>
+            signTransfer.execute(declaration(nextUploadId(), deletedOrganizationId)),
+          ),
+        ),
+      ).toBe('upload-expired');
+      expect(
+        await refusal(
+          asTaskService(deletedOrganizationId, () =>
+            read.execute({ organizationId: deletedOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('not-found');
+
+      const erasure = new EraseOrganizationImportSources(work, objects);
+      await system.run(({ db }) =>
+        db
+          .update(importSources)
+          .set({ promotionToken: randomUUID(), promotionStartedAt: new Date() })
+          .where(eq(importSources.uploadId, uploadId)),
+      );
+      await expect(
+        asDeletion(() => erasure.execute({ organizationId: deletedOrganizationId, signal })),
+      ).resolves.toEqual({ done: false });
+      expect(eraseOrganization).not.toHaveBeenCalled();
+      await system.run(({ db }) =>
+        db
+          .update(importSources)
+          .set({ promotionToken: null, promotionStartedAt: null })
+          .where(eq(importSources.uploadId, uploadId)),
+      );
+      await expect(
+        asDeletion(() => erasure.execute({ organizationId: deletedOrganizationId, signal })),
+      ).resolves.toEqual({ done: false });
+      await expect(
+        asDeletion(() => erasure.execute({ organizationId: deletedOrganizationId, signal })),
+      ).resolves.toEqual({ done: true });
+      expect(eraseOrganization).toHaveBeenCalledWith(deletedOrganizationId, signal);
+      expect(await rows(system, uploadId)).toEqual([]);
+    });
+
+    it('fences at start-up an organization deleted before the import sources existed', async () => {
+      const { system, work, signTransfer, eraseOrganization, objects } = fixtures();
+      const uploadId = nextUploadId();
+      // A source signed before the deletion was recorded without its import fence, as by a
+      // release before this one or an older replica after a rollback.
+      await asUploader(upgradedOrganizationId, () =>
+        signTransfer.execute(declaration(uploadId, upgradedOrganizationId)),
+      );
+      const deletedAt = new Date(Date.now() - 86_400_000);
+      await system.run(({ db }) =>
+        db.insert(organizationDeletions).values({
+          organizationId: upgradedOrganizationId,
+          status: 'deleted',
+          deletionSequence: 0,
+          deletedAt,
+          eraseAfter: deletedAt,
+          erasurePhase: 'done',
+          erasedAt: deletedAt,
+        }),
+      );
+      expect(
+        await system.run(({ db }) =>
+          db
+            .select()
+            .from(importSourceOrganizationFences)
+            .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+        ),
+      ).toEqual([]);
+
+      await service().get(ReconcileImportSourceFencesHandler).onApplicationBootstrap();
+      const [fence] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(fence?.erasedAt).toBeNull();
+      expect(fence?.eraseAfter.getTime()).toBeGreaterThan(Date.now() + 540_000);
+      expect((await rows(system, uploadId))[0]?.status).toBe('deleted');
+      expect(
+        await refusal(
+          asUploader(upgradedOrganizationId, () =>
+            signTransfer.execute(declaration(nextUploadId(), upgradedOrganizationId)),
+          ),
+        ),
+      ).toBe('upload-expired');
+      // A second start-up keeps the fence as it is.
+      await service().get(ReconcileImportSourceFencesHandler).onApplicationBootstrap();
+      const [kept] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(kept?.eraseAfter).toEqual(fence?.eraseAfter);
+
+      // Once due, the cleanup job erases its import objects and sources, then records it.
+      await system.run(({ db }) =>
+        db
+          .update(importSourceOrganizationFences)
+          .set({ eraseAfter: new Date(Date.now() - 1_000) })
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      const fenced = new EraseFencedOrganizations(
+        new DrizzleImportSourceFenceQueue(system),
+        new EraseOrganizationImportSources(work, objects),
+      );
+      await expect(
+        fenced.execute({
+          signal,
+          inOrganization: (organizationId, run) =>
+            runWithOrganizationContext(
+              { organizationId, actor: { type: 'system', id: null }, role: null, scopes: [] },
+              run,
+            ),
+        }),
+      ).resolves.toMatchObject({ erased: 1, failures: 0 });
+      expect(eraseOrganization).toHaveBeenCalledWith(upgradedOrganizationId, signal);
+      expect(await rows(system, uploadId)).toEqual([]);
+      const [finished] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(finished?.erasedAt).not.toBeNull();
+      await system.run(({ db }) =>
+        db
+          .delete(organizationDeletions)
+          .where(eq(organizationDeletions.organizationId, upgradedOrganizationId)),
+      );
+    });
   });
 
   it('answers the liveness probe without a token', async () => {
