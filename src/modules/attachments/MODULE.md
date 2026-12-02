@@ -8,9 +8,11 @@ and OVH Object Storage stores bytes in production.
 
 ## Public entry points
 
-| Entry point | Consumers |
-| ----------- | --------- |
-| None        | None      |
+| Entry point                                                  | Consumers             |
+| ------------------------------------------------------------ | --------------------- |
+| `attachments.module`                                         | organization-deletion |
+| `public/organization-erasure/fence-organization-attachments` | organization-deletion |
+| `public/organization-erasure/erase-organization-attachments` | organization-deletion |
 
 ## Owned tables
 
@@ -18,6 +20,7 @@ and OVH Object Storage stores bytes in production.
 | -------------------------------------------- | ------------------------------------------------------------------------ |
 | `attachments`                                | Reservation and verified metadata, including `scan_status`               |
 | `attachment_candidates`                      | Staging, candidate election, and durable object cleanup                  |
+| `attachment_organization_tombstones`         | Permanent fence of each organization deleted for good                    |
 | `attachment_reconciliation_cursors`          | System-owned cursor and lease for physical object reconciliation         |
 | `attachment_task_tombstones`                 | Task key locks, permanent purge records, and pending cleanup             |
 | `attachment_upload_claims`                   | Active signing lease and encrypted response for 24-hour replay           |
@@ -194,6 +197,25 @@ issuer `storage-service` with its own `system` actor and the organization claim
   it**, cadenway-ops provisions both settings and billing-service trusts the public half of that key
   for the issuer `storage-service`; until then Billing refuses the token and each run stops at once
   with its `error`.
+
+Organization deletion calls `FenceOrganizationAttachments` in the tenant transaction that records
+`organization.deleted.v1` (or its recovery) and commits a row of
+`attachment_organization_tombstones`, never removed. From then on every tenant transaction of the
+module (attachment, Intake and cleanup units of work) refuses the organization with
+`AttachmentOrganizationDeleted` before any statement: routes answer `404 attachment.not-found`, and
+a late `task.purged.v1`, Intake decision or `subscription.changed.v1` is acknowledged without
+effect. The cleanup discoveries and the entitlement reconciliation skip a fenced organization.
+
+`EraseOrganizationAttachments` then erases the organization in bounded, idempotent steps, each
+reading what is left as its progress: `objects` erases a page under `org/<organizationId>/` and its
+restore proofs under `attachment-restore-pins/org/<organizationId>/`, every version and delete
+marker when `S3_ERASE_TRANSIENT_VERSIONS` is on, the current objects otherwise (complete on a bucket
+without versioning); `intake-objects` erases, as transient objects, the opaque `intake/` keys of 50
+reservations (staging key and `intake/` candidates), then deletes those reservations with their
+candidates and claims; `records` deletes 500 rows at a time of the upload claims, candidates,
+attachments, task tombstones, Intake claims, candidates and reservations, and byte entitlement of
+the organization, then removes it from the retries of the entitlement reconciliation. No fact is
+emitted per erased item. Erasure refuses an organization without the fence.
 
 ## Invariants
 

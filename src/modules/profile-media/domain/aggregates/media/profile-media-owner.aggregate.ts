@@ -46,6 +46,17 @@ export class ProfileMediaOwner {
   public get snapshot(): ProfileMediaOwnerSnapshot {
     return { ...this.state, owner: { ...this.state.owner } };
   }
+
+  /**
+   * Whether every later owner fact is dropped: the logo of an organization deleted for good, whose
+   * reservations are erased, so a late change or abandonment would only recreate their records.
+   * A deleted account still retires the assets a late fact names. Source: `organization.deleted.v1`
+   * is final and drops every later event of the organization (`asyncapi/organization-service.yaml`
+   * of `@cadenway/contracts` 0.56.0).
+   */
+  public get dropsLaterFacts(): boolean {
+    return this.state.deleted && this.state.owner.kind === 'organization-logo';
+  }
   // #endregion
 
   // #region Methods

@@ -78,6 +78,13 @@
       "when": 1796167935998,
       "tag": "0010_entitlement_reconciliation_cursor",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796198126765,
+      "tag": "0011_organization_deletion",
+      "breakpoints": true
     }
   ]
 }

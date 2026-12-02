@@ -19,6 +19,12 @@ export const RECONCILE_PROFILE_MEDIA_QUEUE: string = 'storage.reconcile-profile-
 export const RECONCILE_STORAGE_ENTITLEMENTS_QUEUE: string =
   'storage.reconcile-storage-entitlements';
 
+/** System-only queue for the leased, resumable erasure of the organizations deleted for good. */
+export const ERASE_DELETED_ORGANIZATIONS_QUEUE: string = 'storage.erase-deleted-organizations';
+
+/** System-only queue for recovering missed deletions from organization-service's export. */
+export const RECOVER_DELETED_ORGANIZATIONS_QUEUE: string = 'storage.recover-deleted-organizations';
+
 /** Queue declarations shared by the migrator and the application worker. */
 export const jobQueues: readonly JobQueueDeclaration[] = [
   {
@@ -72,6 +78,28 @@ export const jobQueues: readonly JobQueueDeclaration[] = [
     retryBackoff: true,
     retryDelayMaxSeconds: 300,
     expireInSeconds: 60,
+    retentionSeconds: 1_209_600,
+    deleteAfterSeconds: 604_800,
+    deadLetterRetentionSeconds: 1_209_600,
+  },
+  {
+    name: ERASE_DELETED_ORGANIZATIONS_QUEUE,
+    retryLimit: 3,
+    retryDelaySeconds: 10,
+    retryBackoff: true,
+    retryDelayMaxSeconds: 300,
+    expireInSeconds: 900,
+    retentionSeconds: 1_209_600,
+    deleteAfterSeconds: 604_800,
+    deadLetterRetentionSeconds: 1_209_600,
+  },
+  {
+    name: RECOVER_DELETED_ORGANIZATIONS_QUEUE,
+    retryLimit: 3,
+    retryDelaySeconds: 30,
+    retryBackoff: true,
+    retryDelayMaxSeconds: 600,
+    expireInSeconds: 300,
     retentionSeconds: 1_209_600,
     deleteAfterSeconds: 604_800,
     deadLetterRetentionSeconds: 1_209_600,

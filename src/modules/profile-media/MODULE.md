@@ -8,9 +8,11 @@ Gateway establishes current read authorization before forwarding the exact owner
 
 ## Public entry points
 
-| Entry point | Consumers |
-| ----------- | --------- |
-| None        | None      |
+| Entry point                            | Consumers             |
+| -------------------------------------- | --------------------- |
+| `profile-media.module`                 | organization-deletion |
+| `public/media/fence-organization-logo` | organization-deletion |
+| `public/media/erase-organization-logo` | organization-deletion |
 
 ## Owned tables
 
@@ -57,6 +59,17 @@ to its owner service.
   that owner's upload ID and schedule reclamation, including when the reservation arrives late.
 - `user.deleted.v1` permanently fences the account and schedules cleanup of its avatar and
   reservations.
+
+Organization deletion calls `FenceOrganizationLogo` in the transaction that records
+`organization.deleted.v1`: the logo owner of the organization gets the same deletion fence as a
+deleted account, its current logo is retired and its reservations are scheduled for cleanup. A
+later `organization.logo-changed.v1` or `organization.logo-upload-abandoned.v1` of a fenced logo
+owner is acknowledged without effect, and transfers and preparations already refuse it.
+`EraseOrganizationLogo` then erases, 100 ledger objects at a time, every staging and candidate object
+of the organization's logo uploads, the derivative in use included, with its restore proof, every
+version when `S3_ERASE_TRANSIENT_VERSIONS` is on and the current object otherwise, whatever its
+retention; it deletes each ledger row after its object, then the receipts and uploads. The owner
+row stays as the fence.
 
 The five retained durables are `storage-service__apply-avatar-change`,
 `storage-service__abandon-avatar-upload`, `storage-service__delete-avatar-owner`,

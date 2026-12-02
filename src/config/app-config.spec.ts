@@ -65,6 +65,7 @@ describe('appConfigSchema', () => {
       STORAGE_BYTE_QUOTA_ENABLED: false,
       STORAGE_BILLING_ENTITLEMENTS_ENABLED: false,
       STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: false,
+      STORAGE_ORGANIZATION_DELETION_ENABLED: false,
       INTERNAL_TOKEN_AUDIENCE: 'storage-service',
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
@@ -204,6 +205,39 @@ describe('appConfigSchema', () => {
         STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: '',
       }),
     ).toMatchObject({ STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: false });
+  });
+
+  it('requires the Organization URL and the signing key only with the organization deletion', () => {
+    const enabled = { ...complete, STORAGE_ORGANIZATION_DELETION_ENABLED: 'true' };
+    expect(() => loadConfig(appConfigSchema, enabled)).toThrow(
+      /STORAGE_ORGANIZATION_DELETION_ENABLED/u,
+    );
+    expect(() =>
+      loadConfig(appConfigSchema, {
+        ...enabled,
+        ORGANIZATION_SERVICE_URL: 'http://organization-service:3011',
+      }),
+    ).toThrow(/STORAGE_ORGANIZATION_DELETION_ENABLED/u);
+    const privateJwk = JSON.stringify({
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: randomBytes(32).toString('base64url'),
+      d: randomBytes(32).toString('base64url'),
+      kid: 'storage-current',
+    });
+    expect(
+      loadConfig(appConfigSchema, {
+        ...enabled,
+        ORGANIZATION_SERVICE_URL: 'http://organization-service:3011',
+        STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: privateJwk,
+      }),
+    ).toMatchObject({
+      STORAGE_ORGANIZATION_DELETION_ENABLED: true,
+      ORGANIZATION_SERVICE_URL: 'http://organization-service:3011',
+    });
+    expect(
+      loadConfig(appConfigSchema, { ...complete, ORGANIZATION_SERVICE_URL: '' }),
+    ).toMatchObject({ STORAGE_ORGANIZATION_DELETION_ENABLED: false });
   });
 
   it('refuses malformed or private Search fallback keys without echoing the supplied value', () => {

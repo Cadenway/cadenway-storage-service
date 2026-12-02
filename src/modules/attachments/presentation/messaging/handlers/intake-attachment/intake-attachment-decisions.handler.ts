@@ -11,6 +11,7 @@ import { requireOrganizationId } from '@cadenway/nest-common';
 import type { EventConsumers, EventContext } from '@cadenway/nest-messaging';
 import type { OnApplicationBootstrap } from '@nestjs/common';
 
+import { AttachmentOrganizationDeleted } from '../../../../application/models/attachment/attachment-organization-deleted.model.js';
 import type { IntakeAttachmentIdentity } from '../../../../application/models/intake-attachment/intake-attachment-identity.model.js';
 import type { ClaimIntakeAttachment } from '../../../../application/use-cases/commands/intake-attachment/claim-intake-attachment/claim-intake-attachment.use-case.js';
 import type { ReleaseIntakeAttachment } from '../../../../application/use-cases/commands/intake-attachment/release-intake-attachment/release-intake-attachment.use-case.js';
@@ -56,10 +57,10 @@ export class IntakeAttachmentDecisionsHandler implements OnApplicationBootstrap 
       event: INTAKE_ATTACHMENT_CLAIMED_V1,
       deliverPolicy: 'all',
       handle: async (fact, context) => {
-        await this.claim.execute({
-          ...intakeDecisionIdentity(fact, context),
-          taskKey: fact.taskKey,
-        });
+        const identity = intakeDecisionIdentity(fact, context);
+        await AttachmentOrganizationDeleted.dropDelivery(() =>
+          this.claim.execute({ ...identity, taskKey: fact.taskKey }),
+        );
         context.signal.throwIfAborted();
       },
     });
@@ -69,7 +70,8 @@ export class IntakeAttachmentDecisionsHandler implements OnApplicationBootstrap 
       event: INTAKE_ATTACHMENT_RELEASED_V1,
       deliverPolicy: 'all',
       handle: async (fact, context) => {
-        await this.release.execute(intakeDecisionIdentity(fact, context));
+        const identity = intakeDecisionIdentity(fact, context);
+        await AttachmentOrganizationDeleted.dropDelivery(() => this.release.execute(identity));
         context.signal.throwIfAborted();
       },
     });

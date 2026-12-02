@@ -21,6 +21,7 @@ import { addAbortSignal, Readable } from 'node:stream';
 
 import {
   eraseS3ObjectVersions,
+  eraseS3PrefixPage,
   hasS3ObjectHistory,
   immutableS3VersionId,
   restoreProofKey,
@@ -37,6 +38,7 @@ import {
 } from '../../../application/ports/outbound/object-storage/attachment/attachment-object-store.port.js';
 import type { IntakeAttachmentObjectEraser } from '../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-eraser.port.js';
 import type { IntakeAttachmentObjectInventory } from '../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-inventory.port.js';
+import type { AttachmentOrganizationObjectEraser } from '../../../application/ports/outbound/object-storage/organization-erasure/attachment-organization-object-eraser.port.js';
 import type { IntakeAttachmentObjectStore } from '../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-store.port.js';
 import { MAX_ATTACHMENT_SIZE_BYTES } from '../../../domain/aggregates/attachment/attachment.aggregate.js';
 import type { AttachmentVerification } from '../../../domain/value-objects/attachment/attachment-verification.value-object.js';
@@ -231,7 +233,8 @@ export class S3AttachmentObjectStore
     AttachmentObjectInventory,
     IntakeAttachmentObjectStore,
     IntakeAttachmentObjectEraser,
-    IntakeAttachmentObjectInventory
+    IntakeAttachmentObjectInventory,
+    AttachmentOrganizationObjectEraser
 {
   // #region Properties
   /** Client for operations on the internal storage endpoint. */
@@ -654,6 +657,49 @@ export class S3AttachmentObjectStore
     } catch (error) {
       if (!missingObject(error)) throw new AttachmentObjectStorageError();
     }
+  }
+
+  /** Erases a page under the organization prefix and its restore proofs, keeping keys untraced. */
+  public async eraseOrganizationObjects(
+    organizationId: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const prefix = `org/${checkedOrganization(organizationId)}/`;
+    signal.throwIfAborted();
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(STORAGE_DEADLINE_MS)]);
+      return await context.with(suppressTracing(context.active()), async () => {
+        const objects = await eraseS3PrefixPage(
+          this.storage,
+          this.bucket,
+          prefix,
+          this.eraseTransientVersions,
+          deadline,
+        );
+        const proofs = await eraseS3PrefixPage(
+          this.storage,
+          this.bucket,
+          restoreProofKey(prefix),
+          this.eraseTransientVersions,
+          deadline,
+        );
+        return objects && proofs;
+      });
+    } catch {
+      signal.throwIfAborted();
+      throw new AttachmentObjectStorageError();
+    }
+  }
+
+  /** Erases an opaque Intake key of a deleted organization as a transient object. */
+  public async eraseIntakeObjectHistory(
+    organizationId: string,
+    objectKey: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    requireIntakeStagingKey(objectKey);
+    await this.deleteIntakeObject({ organizationId, objectKey, retention: 'transient' });
   }
 
   /** Closes both SDK clients during application shutdown. */

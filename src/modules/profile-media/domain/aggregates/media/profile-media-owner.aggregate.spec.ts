@@ -81,4 +81,11 @@ describe('ProfileMediaOwner', () => {
       retireAssetIds: [],
     });
   });
+
+  it('drops later facts only for the logo of an organization deleted for good', () => {
+    const logo = { kind: 'organization-logo', id: CAMILLE } as const;
+    expect(ProfileMediaOwner.empty(logo).dropsLaterFacts).toBe(false);
+    expect(ProfileMediaOwner.empty(logo).remove().owner.dropsLaterFacts).toBe(true);
+    expect(ProfileMediaOwner.empty(AVATAR).remove().owner.dropsLaterFacts).toBe(false);
+  });
 });

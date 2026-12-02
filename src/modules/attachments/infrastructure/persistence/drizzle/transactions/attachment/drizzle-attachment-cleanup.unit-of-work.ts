@@ -4,6 +4,7 @@ import type { AttachmentCleanupTransaction } from '../../../../../application/po
 import type { AttachmentCleanupUnitOfWork } from '../../../../../application/ports/outbound/transactions/attachment/attachment-cleanup-unit-of-work.port.js';
 import type { AttachmentActor } from '../../../../../application/models/attachment/attachment-actor.model.js';
 import type { AttachmentFact } from '../../../../../domain/events/attachment/attachment-fact.event.js';
+import { refuseDeletedOrganization } from '../../repositories/attachment/drizzle-attachment-organization-fence.repository.js';
 import { DrizzleAttachmentCleanupTransaction } from '../../repositories/attachment/drizzle-attachment-cleanup-transaction.repository.js';
 
 type FactWriter = (
@@ -28,13 +29,15 @@ export class DrizzleAttachmentCleanupUnitOfWork implements AttachmentCleanupUnit
     organizationId: string,
     work: (store: AttachmentCleanupTransaction) => Promise<T>,
   ): Promise<T> {
-    return this.runner.run((scope) =>
-      work(
+    return this.runner.run(async (scope) => {
+      // A deleted organization gets no cleanup fact: its erasure emits no event per item.
+      await refuseDeletedOrganization(scope, organizationId);
+      return work(
         new DrizzleAttachmentCleanupTransaction(scope, organizationId, (fact, actor) =>
           this.writeFact(scope, fact, actor),
         ),
-      ),
-    );
+      );
+    });
   }
   // #endregion
 }

@@ -1,0 +1,15 @@
+import type { RecoveryLease } from '../../../../models/deletion/recovery-lease.model.js';
+
+/** The single, leased position of the recovery of missed deletions, in system transactions. */
+export interface RecoveryCursor {
+  // #region Methods
+  /** Leases the cursor, or returns `null` while another worker holds it. */
+  acquire(): Promise<RecoveryLease | null>;
+
+  /** Saves the next position and extends the lease; `false` when the lease was lost. */
+  save(leaseId: string, cursor: string | null): Promise<boolean>;
+
+  /** Ends the lease, keeping the saved position. */
+  release(leaseId: string): Promise<void>;
+  // #endregion
+}

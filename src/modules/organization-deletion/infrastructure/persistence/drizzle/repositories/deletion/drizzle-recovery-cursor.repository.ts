@@ -1,0 +1,71 @@
+import type { SystemTransactionRunner } from '@cadenway/nest-common/database';
+import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
+
+import type { RecoveryLease } from '../../../../../application/models/deletion/recovery-lease.model.js';
+import type { RecoveryCursor } from '../../../../../application/ports/outbound/persistence/deletion/recovery-cursor.port.js';
+import { organizationDeletionCursors } from '../../schemas/deletion/organization-deletions.schema.js';
+
+/** Lease of the recovery cursor; each saved page extends it. */
+const LEASE = sql.raw(`interval '5 minutes'`);
+
+/**
+ * The single recovery cursor in system transactions: a run claims it with
+ * `insert … on conflict do update` only when no live lease holds it, saves it by compare-and-set on
+ * its lease, and releases it at the end.
+ */
+export class DrizzleRecoveryCursor implements RecoveryCursor {
+  // #region Constructor
+  /** Binds the system runner. */
+  public constructor(private readonly system: SystemTransactionRunner) {}
+  // #endregion
+
+  // #region Methods
+  /** Leases the cursor unless a live lease holds it. */
+  public acquire(): Promise<RecoveryLease | null> {
+    return this.system.run(async ({ db }) => {
+      const table = organizationDeletionCursors;
+      const lease = { leaseId: sql`uuidv7()`, leasedUntil: sql`clock_timestamp() + ${LEASE}` };
+      const [row] = await db
+        .insert(table)
+        .values({ scope: 'recovery', ...lease })
+        .onConflictDoUpdate({
+          target: table.scope,
+          set: lease,
+          setWhere: or(isNull(table.leasedUntil), lte(table.leasedUntil, sql`clock_timestamp()`)),
+        })
+        .returning({ id: table.leaseId, cursor: table.cursor });
+      return row?.id ? { id: row.id, cursor: row.cursor } : null;
+    });
+  }
+
+  /** Saves the position while the lease is live. */
+  public save(leaseId: string, cursor: string | null): Promise<boolean> {
+    return this.system.run(async ({ db }) => {
+      const table = organizationDeletionCursors;
+      const saved = await db
+        .update(table)
+        .set({ cursor, leasedUntil: sql`clock_timestamp() + ${LEASE}` })
+        .where(
+          and(
+            eq(table.scope, 'recovery'),
+            eq(table.leaseId, leaseId),
+            gt(table.leasedUntil, sql`clock_timestamp()`),
+          ),
+        )
+        .returning({ scope: table.scope });
+      return saved.length === 1;
+    });
+  }
+
+  /** Ends the lease, keeping the saved position. */
+  public async release(leaseId: string): Promise<void> {
+    await this.system.run(async ({ db }) => {
+      const table = organizationDeletionCursors;
+      await db
+        .update(table)
+        .set({ leaseId: null, leasedUntil: null })
+        .where(and(eq(table.scope, 'recovery'), eq(table.leaseId, leaseId)));
+    });
+  }
+  // #endregion
+}

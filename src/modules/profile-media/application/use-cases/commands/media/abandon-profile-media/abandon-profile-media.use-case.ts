@@ -15,6 +15,7 @@ export class AbandonProfileMedia {
   public execute(input: AbandonProfileMediaInput): Promise<AbandonProfileMediaOutput> {
     return this.work.run(input.owner, async (store) => {
       const owner = await store.lockOwner(input.owner);
+      if (owner.dropsLaterFacts) return { applied: true };
       const upload = await store.lockUpload(input.owner, input.uploadId);
       if (owner.snapshot.assetId !== input.uploadId.toLowerCase()) {
         await store.saveUpload(

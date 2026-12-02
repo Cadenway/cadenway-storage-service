@@ -24,9 +24,11 @@ import {
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { ProfileMediaCapability } from '../../../application/models/media/profile-media-capability.model.js';
 import type { ProfileMediaCleanupLease } from '../../../application/models/media/profile-media-cleanup-lease.model.js';
+import type { ProfileMediaLedgerObject } from '../../../application/models/media/profile-media-ledger-object.model.js';
 import type { ProfileMediaObjectPage } from '../../../application/models/media/profile-media-object-page.model.js';
 import type { ProfileMediaEraser } from '../../../application/ports/outbound/object-storage/media/profile-media-eraser.port.js';
 import type { ProfileMediaObjectInventory } from '../../../application/ports/outbound/object-storage/media/profile-media-object-inventory.port.js';
+import type { ProfileMediaOrganizationEraser } from '../../../application/ports/outbound/object-storage/media/profile-media-organization-eraser.port.js';
 import {
   ProfileMediaUnavailable,
   type ProfileMediaObjects,
@@ -190,7 +192,11 @@ async function boundedBody(
 
 /** Keeps profile transfers in a private object namespace distinct from task attachments. */
 export class S3ProfileMediaObjects
-  implements ProfileMediaObjects, ProfileMediaEraser, ProfileMediaObjectInventory
+  implements
+    ProfileMediaObjects,
+    ProfileMediaEraser,
+    ProfileMediaObjectInventory,
+    ProfileMediaOrganizationEraser
 {
   // #region Properties
   /** Preserve every candidate registered before version-aware cleanup is enabled. */
@@ -443,6 +449,41 @@ export class S3ProfileMediaObjects
     } catch (error) {
       signal?.throwIfAborted();
       if (!missing(error)) throw new ProfileMediaUnavailable();
+    }
+  }
+
+  /** Erases a logo object of a deleted organization and its proof, whatever their retention. */
+  public async eraseLogoObject(
+    organizationId: string,
+    object: ProfileMediaLedgerObject,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    profileMediaOwner({ kind: 'organization-logo', id: organizationId });
+    const uploadId = profileMediaIdentity(object.uploadId, true);
+    const objectId = profileMediaIdentity(object.objectId, true);
+    const key = objectId === uploadId ? stagingKey(uploadId) : candidateKey(uploadId, objectId);
+    const budget = deadline(signal);
+    try {
+      await privateRequest(async () => {
+        for (const erased of [key, restoreProofKey(key)]) {
+          if (this.eraseTransientVersions) {
+            await eraseS3ObjectVersions(this.storage, this.bucket, erased, budget);
+          } else {
+            await this.storage
+              .send(new DeleteObjectCommand({ Bucket: this.bucket, Key: erased }), {
+                abortSignal: budget,
+              })
+              .catch((error: unknown) => {
+                if (!missing(error)) throw error;
+              });
+          }
+        }
+      });
+      signal.throwIfAborted();
+    } catch {
+      signal.throwIfAborted();
+      throw new ProfileMediaUnavailable();
     }
   }
 

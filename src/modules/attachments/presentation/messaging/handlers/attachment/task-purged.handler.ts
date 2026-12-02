@@ -4,6 +4,7 @@ import { requireOrganizationId } from '@cadenway/nest-common';
 import type { EventConsumers, EventContext } from '@cadenway/nest-messaging';
 import type { OnApplicationBootstrap } from '@nestjs/common';
 
+import { AttachmentOrganizationDeleted } from '../../../../application/models/attachment/attachment-organization-deleted.model.js';
 import type { RecordTaskPurge } from '../../../../application/use-cases/commands/attachment/record-task-purge/record-task-purge.use-case.js';
 
 /** Records task revocation in the kit's durable delivery transaction. */
@@ -38,11 +39,14 @@ export class TaskPurgedHandler implements OnApplicationBootstrap {
     const claimed = await context.claimVersion(`task:${payload.key}`);
     context.signal.throwIfAborted();
     if (claimed) {
-      await this.recordPurge.execute({
-        organizationId,
-        taskKey: payload.key,
-        actor: payload.actor,
-      });
+      // A late purge of a deleted organization is dropped: its erasure already removed the task.
+      await AttachmentOrganizationDeleted.dropDelivery(() =>
+        this.recordPurge.execute({
+          organizationId,
+          taskKey: payload.key,
+          actor: payload.actor,
+        }),
+      );
     }
   }
   // #endregion

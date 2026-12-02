@@ -7,10 +7,14 @@ import { ProfileMediaUnavailable } from '../../../../application/models/media/pr
 import type { ProfileMediaEraser } from '../../../../application/ports/outbound/object-storage/media/profile-media-eraser.port.js';
 import type { ProfileMediaObjects } from '../../../../application/ports/outbound/object-storage/media/profile-media-objects.port.js';
 import type { ProfileMediaObjectInventory } from '../../../../application/ports/outbound/object-storage/media/profile-media-object-inventory.port.js';
+import type { ProfileMediaOrganizationEraser } from '../../../../application/ports/outbound/object-storage/media/profile-media-organization-eraser.port.js';
 import { S3ProfileMediaObjects } from '../../../../infrastructure/adapters/object-storage/s3-profile-media-objects.adapter.js';
 import { PROFILE_MEDIA_OBJECTS } from '../../../tokens/media/profile-media.token.js';
 
-type ObjectStore = ProfileMediaObjects & ProfileMediaEraser & ProfileMediaObjectInventory;
+type ObjectStore = ProfileMediaObjects &
+  ProfileMediaEraser &
+  ProfileMediaObjectInventory &
+  ProfileMediaOrganizationEraser;
 
 function objectStoreUnavailable(): Promise<never> {
   return Promise.reject(new ProfileMediaUnavailable());
@@ -31,6 +35,8 @@ export const profileMediaObjectStoreProvider: FactoryProvider<ObjectStore> = {
         readCandidate: objectStoreUnavailable,
         erase: objectStoreUnavailable,
         listProfileMediaObjects: objectStoreUnavailable,
+        // Without object storage no logo was ever stored: an erasure has no object to remove.
+        eraseLogoObject: () => Promise.resolve(),
       };
     }
     return new S3ProfileMediaObjects(
