@@ -12,7 +12,9 @@ runs the outbox relay, and its readiness checks PostgreSQL and NATS. The one mig
 tables of the service kit, owned by the platform module (`src/modules/platform/MODULE.md`). No
 business code, route or event exists yet: `@cadenway/contracts` defines no event of this service, so
 nothing is published or consumed. The target architecture in this guide is what they must follow.
-Attachments, Intake and Profile Media use the object storage and upload transfer settings below.
+Attachments, Intake, Profile Media and Import sources use the object storage and upload transfer
+settings below. Import sources also need `STORAGE_IMPORTS_ENABLED` and the task-service issuer key
+(`.env.example`).
 
 The commands below are the documented workflow. Inspect the repository's actual manifests and files before running them, and report unavailable checks rather than inventing replacements. Run Git, pnpm, build, and test commands with this repository as the working directory, never from the parent workspace.
 

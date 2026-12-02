@@ -144,8 +144,9 @@ const optionalProjectionCursorSecret = z
  *   them.
  * - `INTERNAL_TOKEN_AUDIENCE` and `INTERNAL_TOKEN_TRUSTED_ISSUERS`: the `aud` this service accepts
  *   and the public keys of the backends allowed to call it.
- * - `SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS` and `BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS`:
- *   optional comma-separated public Ed25519 JWKs for issuers absent from the explicit trust map.
+ * - `SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS`, `BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS` and
+ *   `TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS`: optional comma-separated public Ed25519 JWKs for issuers
+ *   absent from the explicit trust map. Task-service reads and deletes the import sources.
  * - `SEARCH_PROJECTION_CURSOR_SECRET` and `BILLING_PROJECTION_CURSOR_SECRET`: separate optional
  *   service keys for authenticating export cursors across replicas.
  * - `STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED`: schedules the reconciliation of the byte
@@ -157,6 +158,9 @@ const optionalProjectionCursorSecret = z
  *   signed `listDeletedOrganizationsInternal`. Defaults to false; when true,
  *   `ORGANIZATION_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` (whose public key
  *   organization-service must trust for the issuer `storage-service`) are required.
+ * - `STORAGE_IMPORTS_ENABLED`: serves the import-source routes (signed transfer for the gateway, read
+ *   and deletion for task-service). Defaults to false, when they answer `503 storage.unavailable`.
+ *   The cleanup of import sources runs whenever object storage is configured.
  *
  * - `S3_*`: internal and browser-facing endpoints, bucket, region and credentials are required
  *   together with `STORAGE_UPLOAD_RECEIPT_KEYS` when object storage is configured.
@@ -180,6 +184,7 @@ export type AppConfig = BaseConfig &
     readonly STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: boolean;
     readonly BILLING_SERVICE_URL?: string;
     readonly STORAGE_ORGANIZATION_DELETION_ENABLED: boolean;
+    readonly STORAGE_IMPORTS_ENABLED: boolean;
     readonly ORGANIZATION_SERVICE_URL?: string;
     readonly STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK?: InternalTokenSignerConfig['INTERNAL_TOKEN_PRIVATE_JWK'];
   };
@@ -209,6 +214,7 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       ...internalTokenVerifierConfigShape,
       SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: z.string().trim().optional(),
       BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: z.string().trim().optional(),
+      TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: z.string().trim().optional(),
       SEARCH_PROJECTION_CURSOR_SECRET: optionalProjectionCursorSecret,
       BILLING_PROJECTION_CURSOR_SECRET: optionalProjectionCursorSecret,
       STORAGE_BYTE_QUOTA_ENABLED: z
@@ -224,6 +230,10 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
         .default('false')
         .transform((value) => value === 'true'),
       STORAGE_ORGANIZATION_DELETION_ENABLED: z
+        .enum(['true', 'false'])
+        .default('false')
+        .transform((value) => value === 'true'),
+      STORAGE_IMPORTS_ENABLED: z
         .enum(['true', 'false'])
         .default('false')
         .transform((value) => value === 'true'),
@@ -245,6 +255,7 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       {
         SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: searchKeys,
         BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: billingKeys,
+        TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: taskKeys,
         SEARCH_PROJECTION_CURSOR_SECRET: searchCursorSecret,
         BILLING_PROJECTION_CURSOR_SECRET: billingCursorSecret,
         ...config
@@ -281,6 +292,7 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
       const fallbacks = [
         ['search-service', 'SEARCH_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS', searchKeys],
         ['billing-service', 'BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS', billingKeys],
+        ['task-service', 'TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS', taskKeys],
       ] as const;
       for (const [issuer, setting, value] of fallbacks) {
         if (!value || Object.hasOwn(trustedIssuers, issuer)) continue;

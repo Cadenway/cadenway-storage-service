@@ -24,6 +24,7 @@ import sharp from 'sharp';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { ProfileMediaImageProcessor } from '../../../../profile-media/infrastructure/adapters/image-processing/profile-media-image-processor.adapter.js';
+import { S3ImportSourceObjects } from '../../../../import-sources/infrastructure/adapters/object-storage/s3-import-source-objects.adapter.js';
 import { S3ProfileMediaObjects } from '../../../../profile-media/infrastructure/adapters/object-storage/s3-profile-media-objects.adapter.js';
 import type { UploadCapability } from '../../../application/models/attachment/upload-capability.model.js';
 import { S3AttachmentObjectStore } from './s3-attachment-object-store.adapter.js';
@@ -70,6 +71,7 @@ describe('Garage-backed attachment transfers', () => {
   let directory: string | undefined;
   let store: S3AttachmentObjectStore | undefined;
   let profileStore: S3ProfileMediaObjects | undefined;
+  let importStore: S3ImportSourceObjects | undefined;
   let client: S3Client | undefined;
   let endpoint = '';
   let started = false;
@@ -165,6 +167,7 @@ describe('Garage-backed attachment transfers', () => {
     client = new S3Client(configurationS3);
     store = new S3AttachmentObjectStore(BUCKET, configurationS3, endpoint);
     profileStore = new S3ProfileMediaObjects(BUCKET, configurationS3, endpoint);
+    importStore = new S3ImportSourceObjects(BUCKET, configurationS3, endpoint);
     await vi.waitFor(
       async () => {
         await client?.send(new HeadBucketCommand({ Bucket: BUCKET }));
@@ -191,6 +194,7 @@ describe('Garage-backed attachment transfers', () => {
   afterAll(() => {
     store?.onModuleDestroy();
     profileStore?.onModuleDestroy();
+    importStore?.onModuleDestroy();
     client?.destroy();
     try {
       if (started)
@@ -487,6 +491,61 @@ describe('Garage-backed attachment transfers', () => {
       sizeBytes: LIMIT,
       contentType: 'image/png',
       verifiedContentType: 'image/png',
+    });
+  });
+
+  it('signs an import file transfer, serves the first verified bytes and erases them', async () => {
+    if (importStore === undefined || client === undefined) {
+      throw new Error('Garage was not initialized');
+    }
+    const uploadId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f70';
+    const stagingKey = `import-sources/staging/${ORGANIZATION}/${uploadId}`;
+    const storedKey = `import-sources/stored/${ORGANIZATION}/${uploadId}`;
+    const csv = Buffer.from('Key,Summary,Sprint\nCAD-482,Atelier Nord,Sprint 14\n');
+    const source = { organizationId: ORGANIZATION, uploadId, contentType: 'text/csv' };
+    const now = new Date();
+    const capability = await importStore.sign({
+      ...source,
+      sizeBytes: csv.length,
+      expiresAt: new Date(now.getTime() + 120_000),
+      now,
+    });
+    expect(capability.fields).toMatchObject({ key: stagingKey, 'Content-Type': 'text/csv' });
+    const signal = new AbortController().signal;
+    await expect(importStore.open({ ...source, sizeBytes: csv.length }, signal)).resolves.toEqual({
+      status: 'missing',
+    });
+    expect(
+      (await upload(capability, new Uint8Array(csv.length + 1))).status,
+    ).toBeGreaterThanOrEqual(400);
+    expect((await upload(capability, csv)).status).toBe(204);
+
+    const read = async (): Promise<Buffer> => {
+      const opening = await importStore?.open({ ...source, sizeBytes: csv.length }, signal);
+      if (opening?.status !== 'ready') throw new Error('The import file was not opened');
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of opening.content.chunks) chunks.push(chunk);
+      return Buffer.concat(chunks);
+    };
+    expect(await read()).toEqual(csv);
+    // A form submitted again before its expiry never changes the bytes task-service reads.
+    const replaced = Buffer.from(csv.toString('utf8').replace('Atelier Nord', 'Atelier Sud.'));
+    expect(replaced.length).toBe(csv.length);
+    expect((await upload(capability, replaced)).status).toBe(204);
+    expect(await read()).toEqual(csv);
+    await expect(
+      importStore.open({ ...source, sizeBytes: csv.length + 1 }, signal),
+    ).resolves.toEqual({ status: 'mismatch' });
+
+    await importStore.erase({ organizationId: ORGANIZATION, uploadId }, signal);
+    await importStore.erase({ organizationId: ORGANIZATION, uploadId }, signal);
+    for (const key of [stagingKey, storedKey]) {
+      await expect(
+        client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })),
+      ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } });
+    }
+    await expect(importStore.open({ ...source, sizeBytes: csv.length }, signal)).resolves.toEqual({
+      status: 'missing',
     });
   });
 });

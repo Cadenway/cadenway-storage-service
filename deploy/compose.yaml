@@ -23,6 +23,10 @@
 # issuer storage-service) are required, and the broker grants the three storage-service durables of
 # the deletion events. Empty while it stays false.
 #
+# STORAGE_IMPORTS_ENABLED serves the import sources (signed transfer for the gateway, read and
+# deletion for task-service); TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS is the public key of the
+# task-service issuer, required once it is true. Their cleanup runs whenever object storage is set.
+#
 # The S3_* variables are the object storage of the attachments, each from STORAGE_S3_* in
 # cadenway-ops. S3_ENDPOINT is where the service reaches it; S3_PUBLIC_ENDPOINT is the host the
 # browser follows in a signed URL. STORAGE_UPLOAD_RECEIPT_KEYS is the separate versioned keyring
@@ -54,6 +58,8 @@ services:
       BILLING_SERVICE_URL: ${STORAGE_BILLING_SERVICE_URL:-}
       STORAGE_ORGANIZATION_DELETION_ENABLED: ${STORAGE_ORGANIZATION_DELETION_ENABLED:-false}
       ORGANIZATION_SERVICE_URL: ${STORAGE_ORGANIZATION_SERVICE_URL:-}
+      STORAGE_IMPORTS_ENABLED: ${STORAGE_IMPORTS_ENABLED:-false}
+      TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: ${TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS:-}
       STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: ${STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK:-}
       S3_ENDPOINT: ${STORAGE_S3_ENDPOINT}
       S3_PUBLIC_ENDPOINT: ${STORAGE_S3_PUBLIC_ENDPOINT}

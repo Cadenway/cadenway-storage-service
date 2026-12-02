@@ -14,6 +14,7 @@ import { appConfigSchema } from './config/app-config.js';
 import type { AppConfig } from './config/app-config.js';
 import { jobQueues } from './config/job-queues.js';
 import { AttachmentsModule } from './modules/attachments/attachments.module.js';
+import { ImportSourcesModule } from './modules/import-sources/import-sources.module.js';
 import { OrganizationDeletionModule } from './modules/organization-deletion/organization-deletion.module.js';
 import { PlatformModule } from './modules/platform/platform.module.js';
 import { ProfileMediaModule } from './modules/profile-media/profile-media.module.js';
@@ -106,6 +107,7 @@ import { UploadTransfersModule } from './modules/upload-transfers/upload-transfe
     ProfileMediaModule,
     UploadTransfersModule,
     OrganizationDeletionModule,
+    ImportSourcesModule,
   ],
 })
 export class AppModule {}

@@ -66,6 +66,7 @@ describe('appConfigSchema', () => {
       STORAGE_BILLING_ENTITLEMENTS_ENABLED: false,
       STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: false,
       STORAGE_ORGANIZATION_DELETION_ENABLED: false,
+      STORAGE_IMPORTS_ENABLED: false,
       INTERNAL_TOKEN_AUDIENCE: 'storage-service',
       INTERNAL_TOKEN_TRUSTED_ISSUERS: {
         'api-gateway': [
@@ -155,6 +156,28 @@ describe('appConfigSchema', () => {
       BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: 'obsolete-fallback',
     });
     expect(explicit.INTERNAL_TOKEN_TRUSTED_ISSUERS).toEqual(config.INTERNAL_TOKEN_TRUSTED_ISSUERS);
+  });
+
+  it('trusts the task-service key list for the import sources and reads the imports switch', () => {
+    const taskKey = { ...billingKey, kid: 'task-service-current' };
+    const config = loadConfig(appConfigSchema, {
+      ...complete,
+      STORAGE_IMPORTS_ENABLED: 'true',
+      TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: JSON.stringify(taskKey),
+    });
+
+    expect(config.STORAGE_IMPORTS_ENABLED).toBe(true);
+    expect(config.INTERNAL_TOKEN_TRUSTED_ISSUERS).toEqual({
+      ...loadConfig(appConfigSchema, complete).INTERNAL_TOKEN_TRUSTED_ISSUERS,
+      'task-service': [taskKey],
+    });
+    expect(config).not.toHaveProperty('TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS');
+    expect(() =>
+      loadConfig(appConfigSchema, {
+        ...complete,
+        TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: 'fixture-sensitive-value',
+      }),
+    ).toThrow(/TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS/u);
   });
 
   it('reports invalid Billing settings without exposing their values', () => {

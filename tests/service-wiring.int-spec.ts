@@ -36,6 +36,7 @@ import { z } from 'zod';
 import { AppModule } from '../src/app.module.js';
 import { appConfigSchema, uploadTransferPath } from '../src/config/app-config.js';
 import {
+  CLEAN_IMPORT_SOURCES_QUEUE,
   ERASE_DELETED_ORGANIZATIONS_QUEUE,
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
@@ -101,6 +102,16 @@ import { EraseDeletedOrganizations } from '../src/modules/organization-deletion/
 import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/deletion/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
 import { DrizzleOrganizationErasureQueue } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/deletion/drizzle-organization-erasure-queue.repository.js';
 import { EraseOrganizationLogo } from '../src/modules/profile-media/application/use-cases/commands/media/erase-organization-logo/erase-organization-logo.use-case.js';
+import type { ImportSourceObjects } from '../src/modules/import-sources/application/ports/outbound/object-storage/source/import-source-objects.port.js';
+import { CleanImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/clean-import-sources/clean-import-sources.use-case.js';
+import { DeleteImportSource } from '../src/modules/import-sources/application/use-cases/commands/source/delete-import-source/delete-import-source.use-case.js';
+import { SignImportSourceTransfer } from '../src/modules/import-sources/application/use-cases/commands/source/sign-import-source-transfer/sign-import-source-transfer.use-case.js';
+import { ReadImportSource } from '../src/modules/import-sources/application/use-cases/queries/source/read-import-source/read-import-source.use-case.js';
+import { ImportSourceError } from '../src/modules/import-sources/domain/errors/source/import-source.error.js';
+import { AesImportSourceReceiptCipher } from '../src/modules/import-sources/infrastructure/adapters/crypto/aes-import-source-receipt-cipher.adapter.js';
+import { DrizzleImportSourceCleanup } from '../src/modules/import-sources/infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-cleanup.repository.js';
+import { importSources } from '../src/modules/import-sources/infrastructure/persistence/drizzle/schemas/source/import-sources.schema.js';
+import { DrizzleImportSourceUnitOfWork } from '../src/modules/import-sources/infrastructure/persistence/drizzle/transactions/source/drizzle-import-source.unit-of-work.js';
 import { DrizzleProfileMediaOrganizationErasure } from '../src/modules/profile-media/infrastructure/persistence/drizzle/repositories/media/drizzle-profile-media-organization-erasure.repository.js';
 
 // The service as main.ts assembles it, on a disposable PostgreSQL and NATS.
@@ -167,11 +178,12 @@ const serviceTables = [
   ...attachmentTables,
   ...platformTables,
   ...profileTables,
+  'import_sources',
   'organization_deletion_cursors',
   'organization_deletions',
   'upload_transfer_uses',
 ].sort();
-const appliedMigrations = 12;
+const appliedMigrations = 13;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -574,6 +586,7 @@ describe('storage-service wiring', () => {
 
   it('provisions all scheduled cleanup queues with the migrator', async () => {
     const expected = [
+      CLEAN_IMPORT_SOURCES_QUEUE,
       ERASE_DELETED_ORGANIZATIONS_QUEUE,
       PURGE_UPLOAD_RECEIPTS_QUEUE,
       RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
@@ -2334,6 +2347,195 @@ describe('storage-service wiring', () => {
           ),
         ),
       ).rejects.toMatchObject({ code: '23514' });
+    }
+  });
+
+  it('keeps import sources per organization, replays their sealed grant and counts them in no quota', async () => {
+    const tenant: TenantTransactionRunner = service().get(TenantTransactionRunner);
+    const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+    const work = new DrizzleImportSourceUnitOfWork(
+      tenant,
+      new AesImportSourceReceiptCipher({
+        activeKeyId: 'fixture',
+        keys: [{ id: 'fixture', key: randomBytes(32).toString('base64url') }],
+      }),
+    );
+    // An organization of its own, whose attachment usage no other scenario changes.
+    const importOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f01';
+    const uploadId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f60';
+    const expiresAt = new Date(Math.floor(Date.now() / 1_000) * 1_000 + 240_000);
+    const grant = (ticket: string) =>
+      ({
+        uploadId,
+        method: 'POST',
+        url: 'https://files.example.test/cadenway',
+        fields: { ticket },
+        expiresAt: expiresAt.toISOString(),
+      }) as const;
+    const sign = vi
+      .fn<ImportSourceObjects['sign']>()
+      .mockResolvedValueOnce(grant('fixture-first-ticket'))
+      .mockResolvedValueOnce(grant('fixture-second-ticket'));
+    const erase = vi.fn<ImportSourceObjects['erase']>().mockResolvedValue(undefined);
+    const objects: ImportSourceObjects = {
+      sign,
+      open: vi.fn<ImportSourceObjects['open']>().mockResolvedValue({ status: 'missing' }),
+      erase,
+    };
+    const clock = { now: () => new Date() };
+    const declaration = {
+      organizationId: importOrganizationId,
+      uploadId,
+      uploaderUserId: camilleMartinId,
+      fileName: 'atelier-nord.json',
+      contentType: 'application/json',
+      sizeBytes: 2_457_600,
+      expiresAt,
+    };
+    const asTaskService = <T>(organizationId: string, run: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId, actor: { type: 'system', id: 'task-service' }, role: null, scopes: [] },
+        run,
+      );
+    const refusal = async (operation: Promise<unknown>): Promise<string> => {
+      try {
+        await operation;
+      } catch (error) {
+        if (error instanceof ImportSourceError) return error.reason;
+        throw error;
+      }
+      return 'accepted';
+    };
+    const signTransfer = new SignImportSourceTransfer(work, objects, clock);
+    const read = new ReadImportSource(work, objects);
+    const signal = new AbortController().signal;
+
+    try {
+      // Two equivalent signings in parallel answer the same original grant.
+      const [first, second] = await runWithOrganizationContext(memberOf(importOrganizationId), () =>
+        Promise.all([signTransfer.execute(declaration), signTransfer.execute(declaration)]),
+      );
+      expect(second).toEqual(first);
+      const replay = await runWithOrganizationContext(memberOf(importOrganizationId), () =>
+        signTransfer.execute(declaration),
+      );
+      expect(replay).toEqual(first);
+      expect(
+        await refusal(
+          runWithOrganizationContext(memberOf(importOrganizationId), () =>
+            signTransfer.execute({ ...declaration, sizeBytes: 2_457_601 }),
+          ),
+        ),
+      ).toBe('key-reused');
+
+      // The signed fields are stored encrypted only.
+      const stored = await system.run(({ db }) =>
+        db.select({ ciphertext: importSources.ciphertext }).from(importSources),
+      );
+      expect(stored).toHaveLength(1);
+      expect(stored[0]?.ciphertext.toString('utf8')).not.toContain('fixture-');
+
+      // Another organization neither sees nor reads the source.
+      expect(
+        await runWithOrganizationContext(memberOf(otherOrganizationId), () =>
+          tenant.run(({ db }) => db.select().from(importSources)),
+        ),
+      ).toEqual([]);
+      expect(
+        await refusal(
+          asTaskService(otherOrganizationId, () =>
+            read.execute({ organizationId: otherOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('not-found');
+      expect(
+        await refusal(
+          asTaskService(importOrganizationId, () =>
+            read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('upload-not-ready');
+
+      // The source counts toward no quota and appears in no Billing usage snapshot.
+      expect(
+        await runWithOrganizationContext(memberOf(importOrganizationId), () =>
+          tenant.run((scope) =>
+            new DrizzleAttachmentTransaction(
+              scope,
+              importOrganizationId,
+              vi.fn(),
+              undefined,
+            ).lockAndReadStorageAdmission(true),
+          ),
+        ),
+      ).toMatchObject({ usedBytes: 0n });
+      expect(
+        await asTaskService(importOrganizationId, () =>
+          new DrizzleBillingAttachmentUsageReader(tenant).read(importOrganizationId, null, 101),
+        ),
+      ).toMatchObject({ items: [] });
+
+      // Deletion fences the source, erases its objects and is harmless to repeat.
+      const remove = new DeleteImportSource(work, objects, clock);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await expect(
+          asTaskService(importOrganizationId, () =>
+            remove.execute({ organizationId: importOrganizationId, uploadId, signal }),
+          ),
+        ).resolves.toEqual({ found: true });
+      }
+      expect(erase).toHaveBeenCalledTimes(2);
+      expect(
+        await refusal(
+          asTaskService(importOrganizationId, () =>
+            read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+          ),
+        ),
+      ).toBe('not-found');
+      expect(
+        await refusal(
+          runWithOrganizationContext(memberOf(importOrganizationId), () =>
+            signTransfer.execute(declaration),
+          ),
+        ),
+      ).toBe('upload-expired');
+
+      // The cleanup waits until no transfer can still write the source, then forgets it once.
+      const cleanup = new DrizzleImportSourceCleanup(system);
+      expect(await cleanup.claim(20, 300_000)).toEqual([]);
+      await system.run(({ db }) =>
+        db
+          .update(importSources)
+          .set({ cleanupAfter: new Date(Date.now() - 1_000) })
+          .where(eq(importSources.uploadId, uploadId)),
+      );
+      const [lease] = await cleanup.claim(20, 300_000);
+      if (lease === undefined) throw new Error('The due source was not claimed.');
+      expect(lease).toMatchObject({ organizationId: importOrganizationId, uploadId });
+      expect(lease.leasedUntil.getTime()).toBeGreaterThan(Date.now() + 290_000);
+      expect(await cleanup.claim(20, 300_000)).toEqual([]);
+      expect(
+        await cleanup.forget({ ...lease, leasedUntil: new Date(lease.leasedUntil.getTime() + 1) }),
+      ).toBe(false);
+      await system.run(({ db }) =>
+        db
+          .update(importSources)
+          .set({ cleanupAfter: new Date(Date.now() - 1_000) })
+          .where(eq(importSources.uploadId, uploadId)),
+      );
+      await expect(new CleanImportSources(cleanup, objects).execute({ signal })).resolves.toEqual({
+        erased: 1,
+        failures: 0,
+      });
+      expect(erase).toHaveBeenLastCalledWith(
+        { organizationId: importOrganizationId, uploadId },
+        signal,
+      );
+      expect(await system.run(({ db }) => db.select().from(importSources))).toEqual([]);
+    } finally {
+      await system.run(({ db }) =>
+        db.delete(importSources).where(eq(importSources.uploadId, uploadId)),
+      );
     }
   });
 
