@@ -180,6 +180,21 @@ describe('appConfigSchema', () => {
     ).toThrow(/TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS/u);
   });
 
+  it('refuses to serve the import sources without trusting the task-service issuer', () => {
+    const enabled = { ...complete, STORAGE_IMPORTS_ENABLED: 'true' };
+    expect(() => loadConfig(appConfigSchema, enabled)).toThrow(/STORAGE_IMPORTS_ENABLED/u);
+
+    const taskKey = { ...billingKey, kid: 'task-service-current' };
+    const explicit = loadConfig(appConfigSchema, {
+      ...enabled,
+      INTERNAL_TOKEN_TRUSTED_ISSUERS: JSON.stringify({
+        ...loadConfig(appConfigSchema, complete).INTERNAL_TOKEN_TRUSTED_ISSUERS,
+        'task-service': [taskKey],
+      }),
+    });
+    expect(explicit.STORAGE_IMPORTS_ENABLED).toBe(true);
+  });
+
   it('reports invalid Billing settings without exposing their values', () => {
     for (const setting of [
       'BILLING_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS',

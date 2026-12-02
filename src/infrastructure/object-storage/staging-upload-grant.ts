@@ -34,8 +34,9 @@ function policyExpiry(fields: Readonly<Record<string, string>>): number {
 
 /**
  * Signs one browser transfer to an exact staging key: the provider-signed multipart POST of the
- * hosted `presigned-post` mode, restricted to the media type and to 1 byte up to `sizeBytes`, or
- * the one-shot ticket of the local relay, restricted to the exact length. The transfer expires on a
+ * hosted `presigned-post` mode, restricted to the media type and to 1 byte up to `sizeBytes` (or
+ * exactly `sizeBytes` with `exactLength`), or the one-shot ticket of the local relay, restricted to
+ * the exact length. The transfer expires on a
  * whole second, at most `maxSeconds` after `now` and never after `expiresAt`. The caller has
  * already checked the key's namespace, the media type and the size. Signing sends no request.
  *
@@ -50,6 +51,7 @@ export async function signStagingUpload(input: {
   readonly expiresAt: Date;
   readonly now: Date;
   readonly maxSeconds: number;
+  readonly exactLength?: boolean;
   readonly tickets?: UploadTransferTicket | undefined;
 }): Promise<StagingUploadGrant> {
   const limit = input.expiresAt.getTime();
@@ -73,7 +75,13 @@ export async function signStagingUpload(input: {
         Bucket: input.bucket,
         Key: input.key,
         Fields: { 'Content-Type': input.contentType },
-        Conditions: [['content-length-range', 1, input.sizeBytes]],
+        Conditions: [
+          [
+            'content-length-range',
+            input.exactLength === true ? input.sizeBytes : 1,
+            input.sizeBytes,
+          ],
+        ],
         Expires: seconds,
       }),
     );

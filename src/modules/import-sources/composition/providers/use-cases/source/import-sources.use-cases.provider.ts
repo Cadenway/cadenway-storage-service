@@ -8,6 +8,8 @@ import { CLEAN_IMPORT_SOURCES_QUEUE } from '../../../../../../config/job-queues.
 import type { ImportSourceObjects } from '../../../../application/ports/outbound/object-storage/source/import-source-objects.port.js';
 import type { ImportSourceUnitOfWork } from '../../../../application/ports/outbound/transactions/source/import-source-unit-of-work.port.js';
 import { CleanImportSources } from '../../../../application/use-cases/commands/source/clean-import-sources/clean-import-sources.use-case.js';
+import { EraseOrganizationImportSources } from '../../../../application/use-cases/commands/source/erase-organization-import-sources/erase-organization-import-sources.use-case.js';
+import { FenceOrganizationImportSources } from '../../../../application/use-cases/commands/source/fence-organization-import-sources/fence-organization-import-sources.use-case.js';
 import { DeleteImportSource } from '../../../../application/use-cases/commands/source/delete-import-source/delete-import-source.use-case.js';
 import { SignImportSourceTransfer } from '../../../../application/use-cases/commands/source/sign-import-source-transfer/sign-import-source-transfer.use-case.js';
 import { ReadImportSource } from '../../../../application/use-cases/queries/source/read-import-source/read-import-source.use-case.js';
@@ -49,13 +51,24 @@ export const importSourceProviders: readonly Provider[] = [
     provide: ReadImportSource,
     inject: [IMPORT_SOURCE_UNIT_OF_WORK, IMPORT_SOURCE_OBJECTS],
     useFactory: (work: ImportSourceUnitOfWork, objects: ImportSourceObjects) =>
-      new ReadImportSource(work, objects),
+      new ReadImportSource(work, objects, clock),
   },
   {
     provide: DeleteImportSource,
     inject: [IMPORT_SOURCE_UNIT_OF_WORK, IMPORT_SOURCE_OBJECTS],
     useFactory: (work: ImportSourceUnitOfWork, objects: ImportSourceObjects) =>
       new DeleteImportSource(work, objects, clock),
+  },
+  {
+    provide: FenceOrganizationImportSources,
+    inject: [IMPORT_SOURCE_UNIT_OF_WORK],
+    useFactory: (work: ImportSourceUnitOfWork) => new FenceOrganizationImportSources(work, clock),
+  },
+  {
+    provide: EraseOrganizationImportSources,
+    inject: [IMPORT_SOURCE_UNIT_OF_WORK, IMPORT_SOURCE_OBJECTS],
+    useFactory: (work: ImportSourceUnitOfWork, objects: ImportSourceObjects) =>
+      new EraseOrganizationImportSources(work, objects),
   },
 ];
 

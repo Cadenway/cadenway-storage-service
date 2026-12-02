@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ImportSource } from '../../../../../domain/aggregates/source/import-source.aggregate.js';
 import { ImportSourceUnavailable } from '../../../../models/source/import-source-unavailable.model.js';
+import type { ImportSourceTransaction } from '../../../../models/source/import-source-transaction.model.js';
 import type { ImportSourceObjects } from '../../../../ports/outbound/object-storage/source/import-source-objects.port.js';
 import type { ImportSourceUnitOfWork } from '../../../../ports/outbound/transactions/source/import-source-unit-of-work.port.js';
 import { DeleteImportSource } from './delete-import-source.use-case.js';
@@ -24,21 +25,49 @@ const pending = ImportSource.reserve(
   reservedAt,
 );
 
-function setUp(source: ImportSource | null) {
+function unused(): Promise<never> {
+  return Promise.reject(new Error('unused'));
+}
+
+/**
+ * A single row, initially `source`. `signedConcurrently` makes the tombstone insertion lose to a
+ * first signing that committed meanwhile.
+ */
+function setUp(source: ImportSource | null, signedConcurrently: ImportSource | null = null) {
+  let row = source;
   const saved: ImportSource[] = [];
+  const tombstones: ImportSource[] = [];
   const events: string[] = [];
+  const store: ImportSourceTransaction = {
+    find: unused,
+    lock: () => Promise.resolve(row === null ? null : { source: row, storedEtag: null }),
+    readCapability: unused,
+    isOrganizationFenced: unused,
+    insert: unused,
+    insertTombstone: (tombstone) => {
+      if (signedConcurrently !== null) {
+        row = signedConcurrently;
+        return Promise.resolve(false);
+      }
+      tombstones.push(tombstone);
+      row = tombstone;
+      return Promise.resolve(true);
+    },
+    save: (deleted) => {
+      saved.push(deleted);
+      row = deleted;
+      return Promise.resolve();
+    },
+    beginPromotion: unused,
+    completePromotion: unused,
+    abandonPromotion: unused,
+    fenceOrganization: unused,
+    promotionInFlight: unused,
+    forgetOrganizationSources: unused,
+  };
   const work: ImportSourceUnitOfWork = {
     run: async (_organizationId, run) => {
-      const result = await run({
-        find: () => Promise.reject(new Error('unused')),
-        lock: () => Promise.resolve(source),
-        readCapability: () => Promise.reject(new Error('unused')),
-        insert: () => Promise.reject(new Error('unused')),
-        save: (deleted) => {
-          saved.push(deleted);
-          return Promise.resolve();
-        },
-      });
+      const result = await run(store);
       events.push('commit');
       return result;
     },
@@ -48,12 +77,14 @@ function setUp(source: ImportSource | null) {
     return Promise.resolve();
   });
   const objects: ImportSourceObjects = {
-    sign: () => Promise.reject(new Error('unused')),
-    open: () => Promise.reject(new Error('unused')),
+    sign: unused,
+    promote: unused,
+    open: unused,
     erase,
+    eraseOrganization: unused,
   };
   const useCase = new DeleteImportSource(work, objects, { now: () => deletedAt });
-  return { useCase, saved, erase, events };
+  return { useCase, saved, tombstones, erase, events };
 }
 
 describe('DeleteImportSource', () => {
@@ -80,13 +111,33 @@ describe('DeleteImportSource', () => {
     expect(erase).toHaveBeenCalledOnce();
   });
 
-  it('answers an absent source without calling object storage', async () => {
-    const { useCase, erase } = setUp(null);
+  it('leaves a tombstone for an upload id never signed, without calling object storage', async () => {
+    const { useCase, tombstones, erase } = setUp(null);
 
     await expect(useCase.execute({ organizationId, uploadId, signal })).resolves.toEqual({
       found: false,
     });
+    expect(tombstones.map(({ snapshot }) => snapshot)).toEqual([
+      {
+        organizationId,
+        uploadId,
+        status: 'deleted',
+        file: null,
+        cleanupAfter: new Date('2026-11-22T14:30:00.000Z'),
+      },
+    ]);
     expect(erase).not.toHaveBeenCalled();
+  });
+
+  it('fences a first signing that committed while the tombstone waited for it', async () => {
+    const { useCase, saved, tombstones, erase } = setUp(null, pending);
+
+    await expect(useCase.execute({ organizationId, uploadId, signal })).resolves.toEqual({
+      found: true,
+    });
+    expect(tombstones).toHaveLength(0);
+    expect(saved.map(({ snapshot }) => snapshot.status)).toEqual(['deleted']);
+    expect(erase).toHaveBeenCalledOnce();
   });
 
   it('keeps the committed fence when the erasure fails so that the caller retries', async () => {

@@ -10,11 +10,11 @@ import {
 } from '@aws-sdk/client-s3';
 import { context } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
-import { fileTypeFromBuffer } from 'file-type';
 import { addAbortSignal, Readable } from 'node:stream';
 
 import {
   eraseS3KeyPermanently,
+  eraseS3PrefixPage,
   immutableS3VersionId,
   readS3BucketVersioning,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
@@ -22,13 +22,14 @@ import { signStagingUpload } from '../../../../../infrastructure/object-storage/
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { ImportSourceCapability } from '../../../application/models/source/import-source-capability.model.js';
 import type { ImportSourceContent } from '../../../application/models/source/import-source-content.model.js';
-import type { ImportSourceOpening } from '../../../application/models/source/import-source-opening.model.js';
+import type { ImportSourcePromotion } from '../../../application/models/source/import-source-promotion.model.js';
 import {
   ImportSourceUnavailable,
   type ImportSourceObjects,
 } from '../../../application/ports/outbound/object-storage/source/import-source-objects.port.js';
 import {
   isImportSourceContentType,
+  looksLikeImportText,
   MAX_IMPORT_SOURCE_BYTES,
 } from '../../../domain/policies/source/import-source-file.policy.js';
 
@@ -38,7 +39,7 @@ const identity = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const maxTransferSeconds = 300;
 const requestDeadlineMs = 10_000;
 const streamDeadlineMs = 60_000;
-const detectionBytes = 4 * 1024;
+const inspectedBytes = 1024;
 
 interface SourceKeys {
   // #region Properties
@@ -106,51 +107,39 @@ function matchesDeclaration(
   return length === sizeBytes && head.ContentType === contentType;
 }
 
-function entityTag(head: HeadObjectCommandOutput): string {
+function entityTag(head: { readonly ETag?: string | undefined }): string {
   const etag = head.ETag;
   if (etag === undefined || !/^"[!#-~]{1,256}"$/u.test(etag)) throw new ImportSourceUnavailable();
   return etag;
 }
 
-/** Reads chunks until `bytes` are buffered or the stream ends. */
-async function readPrefix(
-  iterator: AsyncIterator<unknown>,
-  bytes: number,
-): Promise<{ readonly chunks: Uint8Array[]; readonly length: number; readonly done: boolean }> {
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  while (length < bytes) {
-    const next = await iterator.next();
-    if (next.done === true) return { chunks, length, done: true };
-    if (!(next.value instanceof Uint8Array)) throw new ImportSourceUnavailable();
-    chunks.push(next.value);
-    length += next.value.length;
+/** Reads a whole bounded body, refusing more bytes than expected. */
+async function boundedBody(body: unknown, limit: number, signal: AbortSignal): Promise<Buffer> {
+  if (!(body instanceof Readable)) throw new ImportSourceUnavailable();
+  try {
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    for await (const chunk of addAbortSignal(signal, body) as AsyncIterable<unknown>) {
+      if (!(chunk instanceof Uint8Array)) throw new ImportSourceUnavailable();
+      length += chunk.length;
+      if (length > limit) throw new ImportSourceUnavailable();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    body.destroy();
   }
-  return { chunks, length, done: false };
 }
 
-/** Yields the buffered prefix, then the rest, failing unless exactly `size` bytes arrive. */
-async function* exactBytes(
-  buffered: readonly Uint8Array[],
-  done: boolean,
-  iterator: AsyncIterator<unknown>,
-  size: number,
-  body: Readable,
-): AsyncGenerator<Uint8Array> {
+/** Yields the body, failing unless exactly `size` bytes arrive. */
+async function* exactBytes(body: Readable, size: number, signal: AbortSignal) {
   let delivered = 0;
   try {
-    for (const chunk of buffered) {
+    for await (const chunk of addAbortSignal(signal, body) as AsyncIterable<unknown>) {
+      if (!(chunk instanceof Uint8Array)) throw new ImportSourceUnavailable();
       delivered += chunk.length;
       if (delivered > size) throw new ImportSourceUnavailable();
       yield chunk;
-    }
-    if (!done) {
-      for (let next = await iterator.next(); next.done !== true; next = await iterator.next()) {
-        if (!(next.value instanceof Uint8Array)) throw new ImportSourceUnavailable();
-        delivered += next.value.length;
-        if (delivered > size) throw new ImportSourceUnavailable();
-        yield next.value;
-      }
     }
     if (delivered !== size) throw new ImportSourceUnavailable();
   } finally {
@@ -160,9 +149,10 @@ async function* exactBytes(
 
 /**
  * Keeps the import files in a private namespace of their own. The browser writes the staging key;
- * the first read copies one verified staged version to a write-once stored key, and every read
- * serves that copy, so that a form submitted again before its expiry never changes the bytes
- * task-service reads. Keys, URLs, fields and bytes stay out of traces and errors.
+ * a promotion inspects one staged version (length, media type, first bytes) and copies exactly
+ * that version to a write-once stored key, and every read serves that copy, so a form submitted
+ * again before its expiry never changes the bytes task-service reads and a rejected transfer
+ * publishes nothing. Keys, URLs, fields and bytes stay out of traces and errors.
  */
 export class S3ImportSourceObjects implements ImportSourceObjects {
   // #region Properties
@@ -195,7 +185,7 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
   // #endregion
 
   // #region Methods
-  /** Signs the staging key for the declared media type and length, at most five minutes. */
+  /** Signs the staging key for the declared media type and exact length, at most five minutes. */
   public async sign(
     input: Parameters<ImportSourceObjects['sign']>[0],
     signal?: AbortSignal,
@@ -213,6 +203,7 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
         expiresAt: input.expiresAt,
         now: input.now,
         maxSeconds: maxTransferSeconds,
+        exactLength: true,
         tickets: this.transferTickets,
       });
       signal?.throwIfAborted();
@@ -223,33 +214,81 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
     }
   }
 
-  /** Opens the stored copy, making it from a verified staged version on the first read. */
-  public async open(
-    input: Parameters<ImportSourceObjects['open']>[0],
+  /** Publishes the stored copy of one inspected staged version, or reports why it cannot. */
+  public async promote(
+    input: Parameters<ImportSourceObjects['promote']>[0],
     signal: AbortSignal,
-  ): Promise<ImportSourceOpening> {
+  ): Promise<ImportSourcePromotion> {
     signal.throwIfAborted();
     requireDeclaration(input.contentType, input.sizeBytes);
     const keys = sourceKeys(input.organizationId, input.uploadId);
     try {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      // A change of the staged object or a concurrent copy retries; three rounds settle either.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        // Only an inspected version is ever copied, so a copy already there is a verified one.
         const stored = await this.head(keys.stored, signal);
         if (stored !== null) {
           if (!matchesDeclaration(stored, input.contentType, input.sizeBytes)) {
-            return { status: 'mismatch' };
+            throw new ImportSourceUnavailable();
           }
-          const opened = await this.stream(keys.stored, entityTag(stored), input, signal);
-          if (opened !== null) return opened;
-          continue;
+          return { status: 'stored', etag: entityTag(stored) };
         }
-        const promoted = await this.promote(keys, input, signal);
-        if (promoted !== 'copied') return { status: promoted };
+        const staged = await this.head(keys.staging, signal);
+        if (staged === null) return { status: 'missing' };
+        if (!matchesDeclaration(staged, input.contentType, input.sizeBytes)) {
+          return { status: 'mismatch' };
+        }
+        const etag = entityTag(staged);
+        const versionId = this.versionAware ? immutableS3VersionId(staged.VersionId) : undefined;
+        const first = await this.inspect(keys.staging, etag, versionId, input.sizeBytes, signal);
+        if (first === null) continue;
+        if (!looksLikeImportText(first)) return { status: 'mismatch' };
+        await this.copy(keys, etag, versionId, signal);
       }
       throw new ImportSourceUnavailable();
     } catch (error) {
       signal.throwIfAborted();
       throw error instanceof ImportSourceUnavailable ? error : new ImportSourceUnavailable();
     }
+  }
+
+  /** Streams the stored copy of the published entity tag. */
+  public async open(
+    input: Parameters<ImportSourceObjects['open']>[0],
+    signal: AbortSignal,
+  ): Promise<ImportSourceContent> {
+    signal.throwIfAborted();
+    requireDeclaration(input.contentType, input.sizeBytes);
+    const { stored } = sourceKeys(input.organizationId, input.uploadId);
+    const budget = deadline(signal, streamDeadlineMs);
+    let object: GetObjectCommandOutput;
+    try {
+      object = await privateRequest(() =>
+        this.storage.send(
+          new GetObjectCommand({ Bucket: this.bucket, Key: stored, IfMatch: input.etag }),
+          { abortSignal: budget },
+        ),
+      );
+    } catch {
+      signal.throwIfAborted();
+      throw new ImportSourceUnavailable();
+    }
+    const body = object.Body;
+    if (
+      !(body instanceof Readable) ||
+      object.ContentType !== input.contentType ||
+      (object.ContentLength !== undefined && object.ContentLength !== input.sizeBytes) ||
+      (object.ContentEncoding !== undefined && object.ContentEncoding !== 'identity') ||
+      object.ETag !== input.etag
+    ) {
+      if (body instanceof Readable) body.destroy();
+      throw new ImportSourceUnavailable();
+    }
+    return {
+      sizeBytes: input.sizeBytes,
+      chunks: exactBytes(body, input.sizeBytes, budget),
+      cancel: () => body.destroy(),
+    };
   }
 
   /** Erases both keys for good, every version on a versioned bucket. */
@@ -266,6 +305,29 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
         for (const key of [keys.staging, keys.stored]) {
           await eraseS3KeyPermanently(this.storage, this.bucket, key, versioned, budget);
         }
+      });
+    } catch {
+      signal.throwIfAborted();
+      throw new ImportSourceUnavailable();
+    }
+  }
+
+  /** Erases one page under each of the organization's two prefixes. */
+  public async eraseOrganization(organizationId: string, signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted();
+    const organization = checkedIdentity(organizationId);
+    const budget = deadline(signal);
+    try {
+      return await privateRequest(async () => {
+        const versioned = await readS3BucketVersioning(this.storage, this.bucket, budget);
+        let empty = true;
+        for (const role of ['staging', 'stored']) {
+          const page = `${prefix}${role}/${organization}/`;
+          if (!(await eraseS3PrefixPage(this.storage, this.bucket, page, versioned, budget))) {
+            empty = false;
+          }
+        }
+        return empty;
       });
     } catch {
       signal.throwIfAborted();
@@ -292,16 +354,53 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
     }
   }
 
-  /** Copies the observed staged version once; a concurrent copy or a rewrite retries the read. */
-  private async promote(
-    keys: SourceKeys,
-    input: { readonly contentType: string; readonly sizeBytes: number },
+  /**
+   * Reads the first bytes of the inspected staged version.
+   *
+   * @returns Null when the staged object changed since it was observed.
+   */
+  private async inspect(
+    key: string,
+    etag: string,
+    versionId: string | undefined,
+    sizeBytes: number,
     signal: AbortSignal,
-  ): Promise<'copied' | 'missing' | 'mismatch'> {
-    const staged = await this.head(keys.staging, signal);
-    if (staged === null) return 'missing';
-    if (!matchesDeclaration(staged, input.contentType, input.sizeBytes)) return 'mismatch';
-    const versionId = this.versionAware ? immutableS3VersionId(staged.VersionId) : undefined;
+  ): Promise<Buffer | null> {
+    const length = Math.min(sizeBytes, inspectedBytes);
+    const budget = deadline(signal);
+    let object: GetObjectCommandOutput;
+    try {
+      object = await privateRequest(() =>
+        this.storage.send(
+          new GetObjectCommand({
+            Bucket: this.bucket,
+            Key: key,
+            IfMatch: etag,
+            VersionId: versionId,
+            Range: `bytes=0-${String(length - 1)}`,
+          }),
+          { abortSignal: budget },
+        ),
+      );
+    } catch (error) {
+      if (changed(error) || missing(error)) return null;
+      throw error;
+    }
+    const bytes = await boundedBody(object.Body, length, budget);
+    if (bytes.length !== length || object.ETag !== etag) throw new ImportSourceUnavailable();
+    return bytes;
+  }
+
+  /**
+   * Copies the inspected staged version to the write-once key. A staged object changed since its
+   * inspection, or a copy another promotion published first, leaves the next round to decide.
+   */
+  private async copy(
+    keys: SourceKeys,
+    etag: string,
+    versionId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
     const source = `${this.bucket}/${keys.staging}`;
     try {
       await privateRequest(() =>
@@ -313,7 +412,7 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
               versionId === undefined
                 ? source
                 : `${source}?versionId=${encodeURIComponent(versionId)}`,
-            CopySourceIfMatch: entityTag(staged),
+            CopySourceIfMatch: etag,
             IfNoneMatch: '*',
           }),
           { abortSignal: deadline(signal) },
@@ -321,63 +420,6 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
       );
     } catch (error) {
       if (!changed(error) && !missing(error)) throw error;
-    }
-    return 'copied';
-  }
-
-  /**
-   * Streams the stored copy of the observed generation after a type detection on its first bytes:
-   * a JSON or CSV file is text, so any binary signature is a mismatch.
-   *
-   * @returns Null when the copy changed since it was observed.
-   */
-  private async stream(
-    key: string,
-    etag: string,
-    input: { readonly contentType: string; readonly sizeBytes: number },
-    signal: AbortSignal,
-  ): Promise<ImportSourceOpening | null> {
-    const budget = deadline(signal, streamDeadlineMs);
-    let object: GetObjectCommandOutput;
-    try {
-      object = await privateRequest(() =>
-        this.storage.send(new GetObjectCommand({ Bucket: this.bucket, Key: key, IfMatch: etag }), {
-          abortSignal: budget,
-        }),
-      );
-    } catch (error) {
-      if (changed(error) || missing(error)) return null;
-      throw error;
-    }
-    const body = object.Body;
-    if (!(body instanceof Readable)) throw new ImportSourceUnavailable();
-    try {
-      if (
-        object.ContentType !== input.contentType ||
-        (object.ContentLength !== undefined && object.ContentLength !== input.sizeBytes) ||
-        (object.ContentEncoding !== undefined && object.ContentEncoding !== 'identity') ||
-        object.ETag !== etag
-      ) {
-        throw new ImportSourceUnavailable();
-      }
-      const iterator = (addAbortSignal(budget, body) as AsyncIterable<unknown>)[
-        Symbol.asyncIterator
-      ]();
-      const head = await readPrefix(iterator, detectionBytes);
-      const sample = Buffer.concat(head.chunks).subarray(0, detectionBytes);
-      if ((await fileTypeFromBuffer(sample)) !== undefined) {
-        body.destroy();
-        return { status: 'mismatch' };
-      }
-      const content: ImportSourceContent = {
-        sizeBytes: input.sizeBytes,
-        chunks: exactBytes(head.chunks, head.done, iterator, input.sizeBytes, body),
-        cancel: () => body.destroy(),
-      };
-      return { status: 'ready', content };
-    } catch (error) {
-      body.destroy();
-      throw error;
     }
   }
   // #endregion

@@ -159,7 +159,8 @@ const optionalProjectionCursorSecret = z
  *   `ORGANIZATION_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` (whose public key
  *   organization-service must trust for the issuer `storage-service`) are required.
  * - `STORAGE_IMPORTS_ENABLED`: serves the import-source routes (signed transfer for the gateway, read
- *   and deletion for task-service). Defaults to false, when they answer `503 storage.unavailable`.
+ *   and deletion for task-service). Defaults to false, when they answer `503 storage.unavailable`;
+ *   when true, the merged trust map must include the `task-service` issuer.
  *   The cleanup of import sources runs whenever object storage is configured.
  *
  * - `S3_*`: internal and browser-facing endpoints, bucket, region and credentials are required
@@ -313,6 +314,16 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
           code: 'custom',
           path: [setting],
           message: 'Expected comma-separated public Ed25519 JWKs.',
+        });
+        return z.NEVER;
+      }
+
+      if (config.STORAGE_IMPORTS_ENABLED && !Object.hasOwn(trustedIssuers, 'task-service')) {
+        context.addIssue({
+          code: 'custom',
+          path: ['STORAGE_IMPORTS_ENABLED'],
+          message:
+            'Trust the task-service issuer, in INTERNAL_TOKEN_TRUSTED_ISSUERS or TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS, with the import sources.',
         });
         return z.NEVER;
       }

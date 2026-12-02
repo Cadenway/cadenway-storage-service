@@ -17,9 +17,10 @@ type Handler = S3Client['config']['requestHandler'];
 type HandlerResponse = Awaited<ReturnType<Handler['handle']>>;
 interface RecordedRequest {
   // #region Properties
-  /** Method, path and headers of a request sent to the fake object store. */
+  /** Method, path, query and headers of a request sent to the fake object store. */
   readonly method: string;
   readonly path: string;
+  readonly query: Readonly<Record<string, unknown>>;
   readonly headers: Readonly<Record<string, string>>;
   // #endregion
 }
@@ -50,18 +51,32 @@ function response(
   return { response: { statusCode, headers, body } };
 }
 
-function head(length = csv.length, contentType = 'text/csv'): HandlerResponse {
+function head(length = csv.length, contentType = 'text/csv', tag = etag): HandlerResponse {
   return response(200, {
     'content-type': contentType,
     'content-length': String(length),
-    etag,
+    etag: tag,
   });
 }
 
-function object(bytes: Buffer): HandlerResponse {
+function firstBytes(bytes: Buffer): HandlerResponse {
+  const length = Math.min(bytes.length, 1024);
+  return response(
+    206,
+    {
+      'content-type': 'text/csv',
+      'content-length': String(length),
+      'content-range': `bytes 0-${String(length - 1)}/${String(bytes.length)}`,
+      etag,
+    },
+    Readable.from([bytes.subarray(0, length)]),
+  );
+}
+
+function object(bytes: Buffer, length = bytes.length): HandlerResponse {
   return response(
     200,
-    { 'content-type': 'text/csv', 'content-length': String(bytes.length), etag },
+    { 'content-type': 'text/csv', 'content-length': String(length), etag },
     Readable.from([bytes]),
   );
 }
@@ -95,74 +110,113 @@ describe('S3ImportSourceObjects', () => {
     for (const adapter of adapters.splice(0)) adapter.onModuleDestroy();
   });
 
-  it('copies the verified staged version once to the write-once key, then streams that copy', async () => {
+  it('inspects the staged version before copying exactly that version to the write-once key', async () => {
     const { handle, objects } = fixture();
     handle
       .mockResolvedValueOnce(response(404))
       .mockResolvedValueOnce(head())
+      .mockResolvedValueOnce(firstBytes(csv))
       .mockResolvedValueOnce(copied())
-      .mockResolvedValueOnce(head())
-      .mockResolvedValueOnce(object(csv));
+      .mockResolvedValueOnce(head());
 
-    const opening = await objects.open(source, signal);
-    if (opening.status !== 'ready') throw new Error('The source was not opened.');
-    expect(await bytesOf(opening.content.chunks)).toEqual(csv);
+    await expect(objects.promote(source, signal)).resolves.toEqual({ status: 'stored', etag });
 
     const sent = requests(handle);
     expect(sent.map(described)).toEqual([
       `HEAD /cadenway-local/${stored}`,
       `HEAD /cadenway-local/${staging}`,
+      `GET /cadenway-local/${staging}`,
       `PUT /cadenway-local/${stored}`,
       `HEAD /cadenway-local/${stored}`,
-      `GET /cadenway-local/${stored}`,
     ]);
-    expect(sent[2]?.headers).toMatchObject({
+    expect(sent[2]?.headers).toMatchObject({ 'if-match': etag, range: 'bytes=0-29' });
+    expect(sent[3]?.headers).toMatchObject({
       'x-amz-copy-source': `cadenway-local/${staging}`,
       'x-amz-copy-source-if-match': etag,
       'if-none-match': '*',
     });
-    expect(sent[4]?.headers).toMatchObject({ 'if-match': etag });
+  });
+
+  it('keeps a copy already published by another promotion', async () => {
+    const { handle, objects } = fixture();
+    handle.mockResolvedValueOnce(head(csv.length, 'text/csv', '"published"'));
+
+    await expect(objects.promote(source, signal)).resolves.toEqual({
+      status: 'stored',
+      etag: '"published"',
+    });
+    expect(handle).toHaveBeenCalledOnce();
   });
 
   it('reports a transfer that never arrived as missing', async () => {
     const { handle, objects } = fixture();
     handle.mockResolvedValueOnce(response(404)).mockResolvedValueOnce(response(404));
 
-    await expect(objects.open(source, signal)).resolves.toEqual({ status: 'missing' });
+    await expect(objects.promote(source, signal)).resolves.toEqual({ status: 'missing' });
   });
 
-  it('reports a staged length or media type other than the declaration without copying', async () => {
+  it('publishes nothing for a staged length or media type other than the declaration', async () => {
     for (const staged of [head(csv.length + 1), head(csv.length, 'application/json')]) {
       const { handle, objects } = fixture();
       handle.mockResolvedValueOnce(response(404)).mockResolvedValueOnce(staged);
 
-      await expect(objects.open(source, signal)).resolves.toEqual({ status: 'mismatch' });
+      await expect(objects.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
       expect(handle).toHaveBeenCalledTimes(2);
     }
   });
 
-  it('reports a file with a binary signature as a type mismatch', async () => {
+  it('publishes nothing for binary first bytes, so a corrected transfer can still pass', async () => {
     const { handle, objects } = fixture();
-    const zip = Buffer.concat([
-      Buffer.from([0x50, 0x4b, 0x03, 0x04]),
-      Buffer.alloc(csv.length - 4),
-    ]);
-    handle.mockResolvedValueOnce(head()).mockResolvedValueOnce(object(zip));
+    const binary = Buffer.concat([Buffer.from('Key\u0000'), Buffer.alloc(csv.length - 4, 0x41)]);
+    handle
+      .mockResolvedValueOnce(response(404))
+      .mockResolvedValueOnce(head())
+      .mockResolvedValueOnce(firstBytes(binary));
 
-    await expect(objects.open(source, signal)).resolves.toEqual({ status: 'mismatch' });
+    await expect(objects.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
+    expect(requests(handle).map(({ method }) => method)).toEqual(['HEAD', 'HEAD', 'GET']);
+
+    handle
+      .mockResolvedValueOnce(response(404))
+      .mockResolvedValueOnce(head())
+      .mockResolvedValueOnce(firstBytes(csv))
+      .mockResolvedValueOnce(copied())
+      .mockResolvedValueOnce(head());
+    await expect(objects.promote(source, signal)).resolves.toEqual({ status: 'stored', etag });
+  });
+
+  it('accepts a CSV whose header starts like a binary signature', async () => {
+    const { handle, objects } = fixture();
+    const header = Buffer.from('BM,Summary\nMZ,Sprint 14,CAD-482\n');
+    handle
+      .mockResolvedValueOnce(response(404))
+      .mockResolvedValueOnce(head(header.length))
+      .mockResolvedValueOnce(firstBytes(header))
+      .mockResolvedValueOnce(copied())
+      .mockResolvedValueOnce(head(header.length));
+
+    await expect(objects.promote({ ...source, sizeBytes: header.length }, signal)).resolves.toEqual(
+      { status: 'stored', etag },
+    );
+  });
+
+  it('streams the published copy bound to its entity tag', async () => {
+    const { handle, objects } = fixture();
+    handle.mockResolvedValueOnce(object(csv));
+
+    const content = await objects.open({ ...source, etag }, signal);
+    expect(await bytesOf(content.chunks)).toEqual(csv);
+    expect(requests(handle)[0]?.headers).toMatchObject({ 'if-match': etag });
   });
 
   it('fails the stream when the object delivers fewer bytes than declared', async () => {
     const { handle, objects } = fixture();
-    handle
-      .mockResolvedValueOnce(head())
-      .mockResolvedValueOnce(
-        response(200, { 'content-type': 'text/csv', etag }, Readable.from([csv.subarray(0, 10)])),
-      );
+    handle.mockResolvedValueOnce(
+      response(200, { 'content-type': 'text/csv', etag }, Readable.from([csv.subarray(0, 10)])),
+    );
 
-    const opening = await objects.open(source, signal);
-    if (opening.status !== 'ready') throw new Error('The source was not opened.');
-    await expect(bytesOf(opening.content.chunks)).rejects.toBeInstanceOf(ImportSourceUnavailable);
+    const content = await objects.open({ ...source, etag }, signal);
+    await expect(bytesOf(content.chunks)).rejects.toBeInstanceOf(ImportSourceUnavailable);
   });
 
   it('erases the staged and the stored keys and treats absent ones as erased', async () => {
@@ -186,14 +240,46 @@ describe('S3ImportSourceObjects', () => {
     ]);
   });
 
+  it('erases a page under both prefixes of a deleted organization', async () => {
+    const { handle, objects } = fixture();
+    const empty = response(
+      200,
+      { 'content-type': 'application/xml' },
+      Buffer.from('<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>'),
+    );
+    handle
+      .mockResolvedValueOnce(
+        response(
+          200,
+          { 'content-type': 'application/xml' },
+          Buffer.from('<VersioningConfiguration/>'),
+        ),
+      )
+      .mockResolvedValueOnce(empty)
+      .mockResolvedValueOnce(
+        response(
+          200,
+          { 'content-type': 'application/xml' },
+          Buffer.from('<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>'),
+        ),
+      );
+
+    await expect(objects.eraseOrganization(organizationId, signal)).resolves.toBe(true);
+    expect(requests(handle).map(({ query }) => query.prefix)).toEqual([
+      undefined,
+      `import-sources/staging/${organizationId}/`,
+      `import-sources/stored/${organizationId}/`,
+    ]);
+  });
+
   it('hides provider failures behind an unavailable error', async () => {
     const { handle, objects } = fixture();
     handle.mockResolvedValueOnce(response(500));
 
-    await expect(objects.open(source, signal)).rejects.toBeInstanceOf(ImportSourceUnavailable);
+    await expect(objects.promote(source, signal)).rejects.toBeInstanceOf(ImportSourceUnavailable);
   });
 
-  it('signs only the staging key of the declared source', async () => {
+  it('signs only the staging key of the declared source, for exactly the declared length', async () => {
     const { objects } = fixture();
     const now = new Date();
     const capability = await objects.sign({
@@ -205,6 +291,10 @@ describe('S3ImportSourceObjects', () => {
     expect(capability.uploadId).toBe(uploadId);
     expect(capability.fields.key).toBe(staging);
     expect(capability.fields['Content-Type']).toBe('text/csv');
+    const policy = JSON.parse(
+      Buffer.from(capability.fields.Policy ?? '', 'base64').toString('utf8'),
+    ) as { conditions: unknown[] };
+    expect(policy.conditions).toContainEqual(['content-length-range', csv.length, csv.length]);
     await expect(
       objects.sign({ ...source, contentType: 'application/zip', expiresAt: now, now }),
     ).rejects.toBeInstanceOf(ImportSourceUnavailable);

@@ -20,8 +20,11 @@ export const importSourceObjectsProvider: FactoryProvider<ImportSourceObjects> =
     if (objectStorage === undefined) {
       return {
         sign: objectStoreUnavailable,
+        promote: objectStoreUnavailable,
         open: objectStoreUnavailable,
         erase: objectStoreUnavailable,
+        // Storage may only be unavailable to this deployment: an erasure fails and retries.
+        eraseOrganization: objectStoreUnavailable,
       };
     }
     return new S3ImportSourceObjects(

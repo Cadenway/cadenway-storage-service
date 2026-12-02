@@ -1,7 +1,21 @@
 import type { ImportSourceCapability } from '../../../../models/source/import-source-capability.model.js';
-import type { ImportSourceOpening } from '../../../../models/source/import-source-opening.model.js';
+import type { ImportSourceContent } from '../../../../models/source/import-source-content.model.js';
+import type { ImportSourcePromotion } from '../../../../models/source/import-source-promotion.model.js';
 
 export { ImportSourceUnavailable } from '../../../../models/source/import-source-unavailable.model.js';
+
+/** Declared file of one source, the target of every object operation. */
+interface ImportSourceObject {
+  // #region Properties
+  /** Organization and upload id that select the keys. */
+  readonly organizationId: string;
+  readonly uploadId: string;
+
+  /** Declared media type and exact length. */
+  readonly contentType: string;
+  readonly sizeBytes: number;
+  // #endregion
+}
 
 /**
  * Objects of the import sources, under a prefix of their own outside attachments and profile
@@ -11,40 +25,40 @@ export interface ImportSourceObjects {
   // #region Methods
   /**
    * Signs one multipart transfer to the source's staging key with the declared media type and
-   * exact length. Signing is local: it sends no request to object storage.
+   * exactly the declared length. Signing is local: it sends no request to object storage.
    *
    * @returns A capability that expires at `expiresAt`, at most five minutes after `now`.
    */
   sign(
-    input: {
-      readonly organizationId: string;
-      readonly uploadId: string;
-      readonly contentType: string;
-      readonly sizeBytes: number;
-      readonly expiresAt: Date;
-      readonly now: Date;
-    },
+    input: ImportSourceObject & { readonly expiresAt: Date; readonly now: Date },
     signal?: AbortSignal,
   ): Promise<ImportSourceCapability>;
 
   /**
-   * Opens the stored file, first copying a verified staged transfer once to an immutable key so
-   * that every read returns the same bytes.
+   * Checks the staged object's length, media type and first bytes, then copies exactly that
+   * version once to the write-once stored key. A copy already there was made the same way and
+   * wins. A rejected staged object publishes nothing, so a corrected transfer can still pass.
    */
+  promote(input: ImportSourceObject, signal: AbortSignal): Promise<ImportSourcePromotion>;
+
+  /** Streams the stored copy of the given entity tag. */
   open(
-    input: {
-      readonly organizationId: string;
-      readonly uploadId: string;
-      readonly contentType: string;
-      readonly sizeBytes: number;
-    },
+    input: ImportSourceObject & { readonly etag: string },
     signal: AbortSignal,
-  ): Promise<ImportSourceOpening>;
+  ): Promise<ImportSourceContent>;
 
   /** Erases the staged and stored objects of a source for good; an absent object is erased. */
   erase(
     input: { readonly organizationId: string; readonly uploadId: string },
     signal: AbortSignal,
   ): Promise<void>;
+
+  /**
+   * Erases one bounded page of every import object of a deleted organization, every version
+   * included.
+   *
+   * @returns Whether nothing was left.
+   */
+  eraseOrganization(organizationId: string, signal: AbortSignal): Promise<boolean>;
   // #endregion
 }

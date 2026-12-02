@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { ImportSource } from '../../../../../domain/aggregates/source/import-source.aggregate.js';
+import { ImportSource } from '../../../../../domain/aggregates/source/import-source.aggregate.js';
 import { ImportSourceError } from '../../../../../domain/errors/source/import-source.error.js';
 import type { ImportSourceCapability } from '../../../../models/source/import-source-capability.model.js';
 import type { ImportSourceTransaction } from '../../../../models/source/import-source-transaction.model.js';
@@ -30,24 +30,40 @@ function capability(expiresAt = '2026-11-20T14:05:00.000Z'): ImportSourceCapabil
   };
 }
 
-/** One organization's rows, with the original response kept next to each source. */
-function fakeStore(): {
-  readonly store: ImportSourceTransaction;
-  readonly rows: Map<string, { source: ImportSource; capability: ImportSourceCapability }>;
-} {
-  const rows = new Map<string, { source: ImportSource; capability: ImportSourceCapability }>();
+interface Row {
+  // #region Properties
+  /** The stored source or tombstone and the original response of a signed source. */
+  source: ImportSource;
+  capability: ImportSourceCapability | null;
+  // #endregion
+}
+
+function unused(): Promise<never> {
+  return Promise.reject(new Error('unused'));
+}
+
+/** One organization's rows, with the original response kept next to each signed source. */
+function fakeStore(fenced = false) {
+  const rows = new Map<string, Row>();
   const store: ImportSourceTransaction = {
-    find: (uploadId) => Promise.resolve(rows.get(uploadId)?.source ?? null),
-    lock: (uploadId) => Promise.resolve(rows.get(uploadId)?.source ?? null),
-    readCapability: (source) => {
-      const row = rows.get(source.snapshot.uploadId);
-      return row === undefined
-        ? Promise.reject(new Error('missing'))
-        : Promise.resolve(row.capability);
+    find: (uploadId) => {
+      const row = rows.get(uploadId);
+      return Promise.resolve(row === undefined ? null : { source: row.source, storedEtag: null });
     },
+    lock: (uploadId) => store.find(uploadId),
+    readCapability: (source) => {
+      const signed = rows.get(source.snapshot.uploadId)?.capability;
+      return signed == null ? unused() : Promise.resolve(signed);
+    },
+    isOrganizationFenced: () => Promise.resolve(fenced),
     insert: (source, signed) => {
       if (rows.has(source.snapshot.uploadId)) return Promise.resolve(false);
       rows.set(source.snapshot.uploadId, { source, capability: signed });
+      return Promise.resolve(true);
+    },
+    insertTombstone: (tombstone) => {
+      if (rows.has(tombstone.snapshot.uploadId)) return Promise.resolve(false);
+      rows.set(tombstone.snapshot.uploadId, { source: tombstone, capability: null });
       return Promise.resolve(true);
     },
     save: (source) => {
@@ -55,12 +71,18 @@ function fakeStore(): {
       if (row !== undefined) row.source = source;
       return Promise.resolve();
     },
+    beginPromotion: unused,
+    completePromotion: unused,
+    abandonPromotion: unused,
+    fenceOrganization: unused,
+    promotionInFlight: unused,
+    forgetOrganizationSources: unused,
   };
   return { store, rows };
 }
 
-function setUp(signed = capability()) {
-  const { store, rows } = fakeStore();
+function setUp(signed = capability(), fenced = false) {
+  const { store, rows } = fakeStore(fenced);
   const work: ImportSourceUnitOfWork = {
     run: (organizationId, run) => {
       expect(organizationId).toBe(input.organizationId);
@@ -70,8 +92,10 @@ function setUp(signed = capability()) {
   const sign = vi.fn<ImportSourceObjects['sign']>().mockResolvedValue(signed);
   const objects: ImportSourceObjects = {
     sign,
-    open: () => Promise.reject(new Error('unused')),
-    erase: () => Promise.reject(new Error('unused')),
+    promote: unused,
+    open: unused,
+    erase: unused,
+    eraseOrganization: unused,
   };
   const clock = { now: vi.fn(() => now) };
   return { useCase: new SignImportSourceTransfer(work, objects, clock), sign, rows, clock, store };
@@ -88,7 +112,7 @@ async function reason(work: Promise<unknown>): Promise<string> {
 }
 
 describe('SignImportSourceTransfer', () => {
-  it('signs the declared staging transfer once and records a source due 48 hours later', async () => {
+  it('signs the declared staging transfer once and records a source due before 48 hours', async () => {
     const { useCase, sign, rows } = setUp();
 
     await expect(useCase.execute(input)).resolves.toEqual({ capability: capability() });
@@ -106,8 +130,8 @@ describe('SignImportSourceTransfer', () => {
     );
     expect(rows.get(input.uploadId)?.source.snapshot).toMatchObject({
       status: 'pending',
-      transferExpiresAt: new Date('2026-11-20T14:05:00.000Z'),
-      cleanupAfter: new Date('2026-11-22T14:05:00.000Z'),
+      file: { transferExpiresAt: new Date('2026-11-20T14:05:00.000Z') },
+      cleanupAfter: new Date('2026-11-22T13:05:00.000Z'),
     });
   });
 
@@ -144,6 +168,35 @@ describe('SignImportSourceTransfer', () => {
     if (row === undefined) throw new Error('The source was not recorded.');
     row.source = row.source.delete(now);
     expect(await reason(deleted.useCase.execute(input))).toBe('upload-expired');
+  });
+
+  it('refuses the first signing of an upload id deleted before it', async () => {
+    const { useCase, sign, store } = setUp();
+    await store.insertTombstone(ImportSource.tombstone(input.organizationId, input.uploadId, now));
+
+    expect(await reason(useCase.execute(input))).toBe('upload-expired');
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it('honors a deletion that inserted its tombstone while the first signing was signing', async () => {
+    const { useCase, store, rows } = setUp();
+    const insert = store.insert.bind(store);
+    store.insert = async (source, signed) => {
+      await store.insertTombstone(
+        ImportSource.tombstone(input.organizationId, input.uploadId, now),
+      );
+      return insert(source, signed);
+    };
+
+    expect(await reason(useCase.execute(input))).toBe('upload-expired');
+    expect(rows.get(input.uploadId)?.source.file).toBeNull();
+  });
+
+  it('signs nothing in an organization deleted for good', async () => {
+    const { useCase, sign } = setUp(capability(), true);
+
+    expect(await reason(useCase.execute(input))).toBe('upload-expired');
+    expect(sign).not.toHaveBeenCalled();
   });
 
   it('refuses unsupported pairings before signing', async () => {

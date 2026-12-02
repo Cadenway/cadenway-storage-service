@@ -5,6 +5,7 @@ import {
   RECOVER_DELETED_ORGANIZATIONS_QUEUE,
 } from '../../config/job-queues.js';
 import { AttachmentsModule } from '../attachments/attachments.module.js';
+import { ImportSourcesModule } from '../import-sources/import-sources.module.js';
 import { ProfileMediaModule } from '../profile-media/profile-media.module.js';
 import {
   eraseDeletedOrganizationsHandlerProvider,
@@ -19,11 +20,11 @@ import { organizationDeletionUseCaseProviders } from './composition/providers/us
 
 /**
  * Composition boundary of the deletion of organizations: the deletion state and tombstones, the
- * leased erasure of the deleted organizations through Attachments and Profile Media, and the
- * recovery of missed deletions.
+ * leased erasure of the deleted organizations through Attachments, Profile Media and Import sources,
+ * and the recovery of missed deletions.
  */
 @Module({
-  imports: [AttachmentsModule, ProfileMediaModule],
+  imports: [AttachmentsModule, ProfileMediaModule, ImportSourcesModule],
   providers: [
     organizationDataFenceProvider,
     organizationDataEraserProvider,

@@ -1,5 +1,5 @@
 {
-  "id": "1892f5fb-3805-4748-a67f-e4e3d346b326",
+  "id": "b204cd19-a4e8-40a1-b84f-cd6a2dc3062a",
   "prevId": "f69262c9-99ee-4868-9843-4a9f8d8f7516",
   "version": "7",
   "dialect": "postgresql",
@@ -1348,6 +1348,50 @@
       },
       "isRLSEnabled": false
     },
+    "public.import_source_organization_fences": {
+      "name": "import_source_organization_fences",
+      "schema": "",
+      "columns": {
+        "organization_id": {
+          "name": "organization_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fenced_at": {
+          "name": "fenced_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "import_source_organization_fences_pkey": {
+          "name": "import_source_organization_fences_pkey",
+          "columns": [
+            "organization_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {
+        "import_source_organization_fences_organization_isolation": {
+          "name": "import_source_organization_fences_organization_isolation",
+          "as": "PERMISSIVE",
+          "for": "ALL",
+          "to": [
+            "public"
+          ],
+          "using": "organization_id = nullif(current_setting('app.organization_id', true), '')::uuid or current_setting('app.system_access', true) = 'on'",
+          "withCheck": "organization_id = nullif(current_setting('app.organization_id', true), '')::uuid or current_setting('app.system_access', true) = 'on'"
+        }
+      },
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.import_sources": {
       "name": "import_sources",
       "schema": "",
@@ -1364,75 +1408,87 @@
           "primaryKey": false,
           "notNull": true
         },
-        "uploader_user_id": {
-          "name": "uploader_user_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "file_name": {
-          "name": "file_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content_type": {
-          "name": "content_type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "size_bytes": {
-          "name": "size_bytes",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp (3) with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "transfer_expires_at": {
-          "name": "transfer_expires_at",
-          "type": "timestamp (3) with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
         "status": {
           "name": "status",
           "type": "text",
           "primaryKey": false,
           "notNull": true
         },
-        "cleanup_after": {
-          "name": "cleanup_after",
+        "uploader_user_id": {
+          "name": "uploader_user_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "file_name": {
+          "name": "file_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "content_type": {
+          "name": "content_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "size_bytes": {
+          "name": "size_bytes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
           "type": "timestamp (3) with time zone",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
+        },
+        "transfer_expires_at": {
+          "name": "transfer_expires_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "key_id": {
           "name": "key_id",
           "type": "text",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "nonce": {
           "name": "nonce",
           "type": "bytea",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "ciphertext": {
           "name": "ciphertext",
           "type": "bytea",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "auth_tag": {
           "name": "auth_tag",
           "type": "bytea",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stored_etag": {
+          "name": "stored_etag",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "promotion_started_at": {
+          "name": "promotion_started_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_after": {
+          "name": "cleanup_after",
+          "type": "timestamp (3) with time zone",
           "primaryKey": false,
           "notNull": true
         },
@@ -1478,6 +1534,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "import_sources_promotion_idx": {
+          "name": "import_sources_promotion_idx",
+          "columns": [
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "promotion_started_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"import_sources\".\"promotion_started_at\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {},
@@ -1506,19 +1584,23 @@
       "checkConstraints": {
         "import_sources_status_check": {
           "name": "import_sources_status_check",
-          "value": "\"import_sources\".\"status\" in ('pending', 'deleted')"
+          "value": "\"import_sources\".\"status\" in ('pending', 'stored', 'deleted')"
         },
         "import_sources_declaration_check": {
           "name": "import_sources_declaration_check",
-          "value": "\"import_sources\".\"content_type\" in ('application/json', 'text/csv') and \"import_sources\".\"size_bytes\" between 1 and 20971520 and length(\"import_sources\".\"file_name\") between 1 and 1024"
+          "value": "num_nonnulls(\"import_sources\".\"uploader_user_id\", \"import_sources\".\"file_name\", \"import_sources\".\"content_type\", \"import_sources\".\"size_bytes\", \"import_sources\".\"expires_at\", \"import_sources\".\"transfer_expires_at\", \"import_sources\".\"key_id\", \"import_sources\".\"nonce\", \"import_sources\".\"ciphertext\", \"import_sources\".\"auth_tag\") in (0, 10) and (\"import_sources\".\"status\" = 'deleted' or \"import_sources\".\"uploader_user_id\" is not null)"
         },
-        "import_sources_transfer_check": {
-          "name": "import_sources_transfer_check",
-          "value": "\"import_sources\".\"transfer_expires_at\" <= \"import_sources\".\"expires_at\""
+        "import_sources_file_check": {
+          "name": "import_sources_file_check",
+          "value": "\"import_sources\".\"content_type\" in ('application/json', 'text/csv') and \"import_sources\".\"size_bytes\" between 1 and 20971520 and length(\"import_sources\".\"file_name\") between 1 and 1024 and \"import_sources\".\"transfer_expires_at\" <= \"import_sources\".\"expires_at\""
         },
         "import_sources_sealed_check": {
           "name": "import_sources_sealed_check",
           "value": "octet_length(\"import_sources\".\"nonce\") = 12 and octet_length(\"import_sources\".\"auth_tag\") = 16"
+        },
+        "import_sources_stored_check": {
+          "name": "import_sources_stored_check",
+          "value": "(\"import_sources\".\"status\" <> 'stored' or \"import_sources\".\"stored_etag\" is not null) and (\"import_sources\".\"stored_etag\" is null or \"import_sources\".\"uploader_user_id\" is not null)"
         }
       },
       "isRLSEnabled": false

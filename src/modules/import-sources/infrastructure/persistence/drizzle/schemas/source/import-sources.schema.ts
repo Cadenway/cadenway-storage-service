@@ -16,44 +16,75 @@ const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () =>
 const instant = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 
 /**
- * Temporary files uploaded for an import, one row per task-service upload id of an organization,
- * with the encrypted original signed response. Written in the tenant transaction of the
- * organization; the cleanup job claims due rows in system transactions and deletes them once their
- * objects are erased. Never joined with attachments: no quota or Billing usage reads it.
+ * Temporary files uploaded for an import, one row per task-service upload id of an organization:
+ * a signed source with its encrypted original response, or the tombstone of an upload id deleted
+ * before any signing (no declaration, `deleted`). The first signing and a deletion contend on its
+ * primary key. `promotion_started_at` records a promotion that may still be copying the stored
+ * object. Written in the tenant transaction of the organization; the cleanup job claims due rows
+ * in system transactions and deletes them once their objects are erased. No quota or Billing usage
+ * reads it.
  */
 export const importSources = pgTable(
   'import_sources',
   {
     organizationId: uuid('organization_id').notNull(),
     uploadId: uuid('upload_id').notNull(),
-    uploaderUserId: uuid('uploader_user_id').notNull(),
-    fileName: text('file_name').notNull(),
-    contentType: text('content_type').notNull(),
-    sizeBytes: integer('size_bytes').notNull(),
-    expiresAt: instant('expires_at').notNull(),
-    transferExpiresAt: instant('transfer_expires_at').notNull(),
     status: text('status').notNull(),
+    uploaderUserId: uuid('uploader_user_id'),
+    fileName: text('file_name'),
+    contentType: text('content_type'),
+    sizeBytes: integer('size_bytes'),
+    expiresAt: instant('expires_at'),
+    transferExpiresAt: instant('transfer_expires_at'),
+    keyId: text('key_id'),
+    nonce: bytea('nonce'),
+    ciphertext: bytea('ciphertext'),
+    authTag: bytea('auth_tag'),
+    storedEtag: text('stored_etag'),
+    promotionStartedAt: instant('promotion_started_at'),
     cleanupAfter: instant('cleanup_after').notNull(),
-    keyId: text('key_id').notNull(),
-    nonce: bytea('nonce').notNull(),
-    ciphertext: bytea('ciphertext').notNull(),
-    authTag: bytea('auth_tag').notNull(),
     createdAt: instant('created_at').notNull().defaultNow(),
     updatedAt: instant('updated_at').notNull().defaultNow(),
   },
   (t) => [
     primaryKey({ name: 'import_sources_pkey', columns: [t.organizationId, t.uploadId] }),
     index('import_sources_cleanup_idx').on(t.cleanupAfter, t.organizationId, t.uploadId),
-    check('import_sources_status_check', sql`${t.status} in ('pending', 'deleted')`),
+    index('import_sources_promotion_idx')
+      .on(t.organizationId, t.promotionStartedAt)
+      .where(sql`${t.promotionStartedAt} is not null`),
+    check('import_sources_status_check', sql`${t.status} in ('pending', 'stored', 'deleted')`),
     check(
       'import_sources_declaration_check',
-      sql`${t.contentType} in ('application/json', 'text/csv') and ${t.sizeBytes} between 1 and 20971520 and length(${t.fileName}) between 1 and 1024`,
+      sql`num_nonnulls(${t.uploaderUserId}, ${t.fileName}, ${t.contentType}, ${t.sizeBytes}, ${t.expiresAt}, ${t.transferExpiresAt}, ${t.keyId}, ${t.nonce}, ${t.ciphertext}, ${t.authTag}) in (0, 10) and (${t.status} = 'deleted' or ${t.uploaderUserId} is not null)`,
     ),
-    check('import_sources_transfer_check', sql`${t.transferExpiresAt} <= ${t.expiresAt}`),
+    check(
+      'import_sources_file_check',
+      sql`${t.contentType} in ('application/json', 'text/csv') and ${t.sizeBytes} between 1 and 20971520 and length(${t.fileName}) between 1 and 1024 and ${t.transferExpiresAt} <= ${t.expiresAt}`,
+    ),
     check(
       'import_sources_sealed_check',
       sql`octet_length(${t.nonce}) = 12 and octet_length(${t.authTag}) = 16`,
     ),
+    check(
+      'import_sources_stored_check',
+      sql`(${t.status} <> 'stored' or ${t.storedEtag} is not null) and (${t.storedEtag} is null or ${t.uploaderUserId} is not null)`,
+    ),
     organizationPolicy('import_sources_organization_isolation'),
+  ],
+);
+
+/**
+ * Organizations deleted for good: no import source is signed in them any more. Written in the
+ * tenant transaction that records the deletion; never removed.
+ */
+export const importSourceOrganizationFences = pgTable(
+  'import_source_organization_fences',
+  {
+    organizationId: uuid('organization_id').notNull(),
+    fencedAt: instant('fenced_at').notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ name: 'import_source_organization_fences_pkey', columns: [t.organizationId] }),
+    organizationPolicy('import_source_organization_fences_organization_isolation'),
   ],
 );

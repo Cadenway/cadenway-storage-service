@@ -56,6 +56,29 @@ describe('signStagingUpload', () => {
     );
   });
 
+  it('requires exactly the declared length when asked, and keeps the range otherwise', async () => {
+    vi.useFakeTimers({ now: new Date('2026-11-20T14:00:00.450Z') });
+    const input = {
+      browser,
+      bucket: 'cadenway-local',
+      key,
+      contentType: 'text/csv',
+      sizeBytes: 184_320,
+      expiresAt: new Date('2026-11-20T14:05:00.000Z'),
+      now: new Date(),
+      maxSeconds: 300,
+    };
+
+    const exact = await signStagingUpload({ ...input, exactLength: true });
+    expect(policy(exact.fields).conditions).toContainEqual([
+      'content-length-range',
+      184_320,
+      184_320,
+    ]);
+    const ranged = await signStagingUpload(input);
+    expect(policy(ranged.fields).conditions).toContainEqual(['content-length-range', 1, 184_320]);
+  });
+
   it('never outlives the reservation and refuses a window under one second', async () => {
     vi.useFakeTimers({ now: new Date('2026-11-20T14:00:00.450Z') });
     const input = {
