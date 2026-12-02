@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { ImportSourceError } from '../../errors/source/import-source.error.js';
 import {
   looksLikeImportText,
+  matchesImportMediaType,
   MAX_IMPORT_SOURCE_BYTES,
 } from '../../policies/source/import-source-file.policy.js';
 import type { ImportSourceDeclaration } from '../../value-objects/source/import-source-declaration.value-object.js';
@@ -217,5 +218,23 @@ describe('looksLikeImportText', () => {
     expect(looksLikeImportText(Buffer.from([0x4b, 0x00, 0x65]))).toBe(false);
     expect(looksLikeImportText(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(false);
     expect(looksLikeImportText(Buffer.from([0x41, 0x1b]))).toBe(false);
+  });
+});
+
+describe('matchesImportMediaType', () => {
+  it('requires a JSON file to start with an object or an array after a BOM and white space', () => {
+    for (const text of ['{"boards":[]}', '\uFEFF  \r\n[1]', '\t{}']) {
+      expect(matchesImportMediaType('application/json', Buffer.from(text))).toBe(true);
+    }
+    for (const text of ['Key,Summary\n', '"text"', '   ']) {
+      expect(matchesImportMediaType('application/json', Buffer.from(text))).toBe(false);
+    }
+  });
+
+  it('refuses a CSV file that starts like JSON', () => {
+    expect(matchesImportMediaType('text/csv', Buffer.from('\uFEFFKey,Summary\n'))).toBe(true);
+    expect(matchesImportMediaType('text/csv', Buffer.from('"Key","Summary"\n'))).toBe(true);
+    expect(matchesImportMediaType('text/csv', Buffer.from(' {"boards":[]}'))).toBe(false);
+    expect(matchesImportMediaType('text/csv', Buffer.from('[1,2]'))).toBe(false);
   });
 });

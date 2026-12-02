@@ -23,10 +23,20 @@ export const IMPORT_SOURCE_ERASURE_HEADROOM_MS = 60 * 60 * 1000;
 export const IMPORT_SOURCE_TRANSFER_SETTLE_MS = 15_000;
 
 /**
- * After this long, a promotion that never recorded its outcome has ended one way or the other:
- * each object storage request of a promotion has a 10-second deadline.
+ * Lease of a promotion's owner. A promotion stops all object storage work within one minute, so
+ * once its lease has passed, a promotion that never recorded its outcome has surely ended.
  */
-export const IMPORT_SOURCE_PROMOTION_SETTLE_MS = 2 * 60 * 1000;
+export const IMPORT_SOURCE_PROMOTION_LEASE_MS = 2 * 60 * 1000;
+
+/** Longest object storage work of one promotion, well inside its lease. */
+export const IMPORT_SOURCE_PROMOTION_DEADLINE_MS = 60 * 1000;
+
+/**
+ * Wait between the fence of an organization deleted for good and the erasure of its import
+ * objects: every transfer (five minutes and its settling) and promotion admitted before the fence
+ * has ended by then.
+ */
+export const IMPORT_SOURCE_ORGANIZATION_ERASURE_DELAY_MS = 10 * 60 * 1000;
 
 /** Media type and file extension accepted for each kind of import file. */
 const extensionByContentType: Readonly<Record<string, string>> = {
@@ -75,4 +85,21 @@ export function looksLikeImportText(bytes: Uint8Array): boolean {
     if (byte === 0x7f) return false;
   }
   return true;
+}
+
+/**
+ * Whether the first bytes of an import file fit its declared media type, after an optional UTF-8
+ * byte order mark and white space: a JSON file starts with `{` or `[`, a CSV file starts with
+ * neither. Only these obvious mismatches are refused; task-service judges the rest.
+ */
+export function matchesImportMediaType(contentType: string, bytes: Uint8Array): boolean {
+  let offset = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  while (offset < bytes.length && [0x20, 0x09, 0x0a, 0x0d].includes(bytes[offset] ?? 0)) {
+    offset += 1;
+  }
+  const first = bytes[offset];
+  const structured = first === 0x7b || first === 0x5b;
+  if (contentType === 'application/json') return structured;
+  if (contentType === 'text/csv') return !structured;
+  return false;
 }

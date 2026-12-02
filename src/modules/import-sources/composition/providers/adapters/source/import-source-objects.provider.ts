@@ -19,6 +19,7 @@ export const importSourceObjectsProvider: FactoryProvider<ImportSourceObjects> =
   useFactory: ({ objectStorage }: Readonly<AppConfig>): ImportSourceObjects => {
     if (objectStorage === undefined) {
       return {
+        verifyErasureAccess: objectStoreUnavailable,
         sign: objectStoreUnavailable,
         promote: objectStoreUnavailable,
         open: objectStoreUnavailable,

@@ -111,6 +111,11 @@ import { ImportSourceError } from '../src/modules/import-sources/domain/errors/s
 import { AesImportSourceReceiptCipher } from '../src/modules/import-sources/infrastructure/adapters/crypto/aes-import-source-receipt-cipher.adapter.js';
 import { EraseOrganizationImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/erase-organization-import-sources/erase-organization-import-sources.use-case.js';
 import { FenceOrganizationImportSources } from '../src/modules/import-sources/application/use-cases/commands/source/fence-organization-import-sources/fence-organization-import-sources.use-case.js';
+import { EraseFencedOrganizations } from '../src/modules/import-sources/application/use-cases/commands/source/erase-fenced-organizations/erase-fenced-organizations.use-case.js';
+import { ImportSourceUnavailable } from '../src/modules/import-sources/application/models/source/import-source-unavailable.model.js';
+import { DrizzleImportSourceFenceQueue } from '../src/modules/import-sources/infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-fence-queue.repository.js';
+import { ReconcileImportSourceFencesHandler } from '../src/modules/organization-deletion/presentation/jobs/handlers/deletion/reconcile-import-source-fences.handler.js';
+import { organizationDeletions } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/schemas/deletion/organization-deletions.schema.js';
 import { DrizzleImportSourceCleanup } from '../src/modules/import-sources/infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-cleanup.repository.js';
 import {
   importSourceOrganizationFences,
@@ -2360,8 +2365,12 @@ describe('storage-service wiring', () => {
     // An organization of its own, whose attachment usage no other scenario changes.
     const importOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f01';
     const deletedOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f02';
+    const upgradedOrganizationId = '019a7010-4b5c-7d6e-8f7a-9b0c1d2e3f03';
     const signal = new AbortController().signal;
-    const clock = { now: () => new Date() };
+    const clock = {
+      now: () => new Date(),
+      sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    };
     const etag = '"fixture-generation"';
     let sequence = 0x60;
 
@@ -2397,6 +2406,7 @@ describe('storage-service wiring', () => {
         .fn<ImportSourceObjects['eraseOrganization']>()
         .mockResolvedValue(true);
       const objects: ImportSourceObjects = {
+        verifyErasureAccess: () => Promise.resolve(),
         sign,
         promote,
         open: vi.fn<ImportSourceObjects['open']>().mockResolvedValue({
@@ -2467,7 +2477,11 @@ describe('storage-service wiring', () => {
     afterAll(async () => {
       const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
       await system.run(async ({ db }) => {
-        for (const organizationId of [importOrganizationId, deletedOrganizationId]) {
+        for (const organizationId of [
+          importOrganizationId,
+          deletedOrganizationId,
+          upgradedOrganizationId,
+        ]) {
           await db.delete(importSources).where(eq(importSources.organizationId, organizationId));
           await db
             .delete(importSourceOrganizationFences)
@@ -2628,12 +2642,19 @@ describe('storage-service wiring', () => {
       }
     });
 
-    it('never forgets a source while a promotion may still copy it, then erases both keys', async () => {
+    it('gives a promotion one owner across two reads, a deletion and a cleanup', async () => {
       const { system, signTransfer, read, remove, promote, erase, cleanup, objects } = fixtures();
       const uploadId = nextUploadId();
       await asUploader(importOrganizationId, () => signTransfer.execute(declaration(uploadId)));
+      const due = (): Promise<unknown> =>
+        system.run(({ db }) =>
+          db
+            .update(importSources)
+            .set({ cleanupAfter: new Date(Date.now() - 1_000) })
+            .where(eq(importSources.uploadId, uploadId)),
+        );
 
-      // The promotion is recorded and committed before the copy; the deletion lands meanwhile.
+      // Read A claims the promotion in a committed transaction and blocks in its copy.
       let finishCopy: () => void = () => undefined;
       const copying = new Promise<void>((resolve) => {
         finishCopy = resolve;
@@ -2647,11 +2668,64 @@ describe('storage-service wiring', () => {
         await copying;
         return { status: 'stored', etag };
       });
-      const reading = asTaskService(importOrganizationId, () =>
+      const readA = asTaskService(importOrganizationId, () =>
         read.execute({ organizationId: importOrganizationId, uploadId, signal }),
       );
       await started;
-      expect((await rows(system, uploadId))[0]?.promotionStartedAt).not.toBeNull();
+      const [claimed] = await rows(system, uploadId);
+      expect(claimed?.promotionToken).not.toBeNull();
+
+      // Read B finds the live claim and waits instead of copying or clearing it.
+      const readB = asTaskService(importOrganizationId, () =>
+        read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      expect(promote).toHaveBeenCalledOnce();
+      expect((await rows(system, uploadId))[0]?.promotionToken).toBe(claimed?.promotionToken);
+
+      // The deletion lands during the copy; the cleanup never takes the claimed source.
+      await asTaskService(importOrganizationId, () =>
+        remove.execute({ organizationId: importOrganizationId, uploadId, signal }),
+      );
+      await due();
+      expect(await cleanup.claim(20, 300_000)).toEqual([]);
+
+      // A's copy ends: A releases its own claim and publishes nothing; B sees the deletion.
+      finishCopy();
+      expect(await refusal(readA)).toBe('not-found');
+      expect(await refusal(readB)).toBe('not-found');
+      expect((await rows(system, uploadId))[0]).toMatchObject({
+        status: 'deleted',
+        storedEtag: null,
+        promotionToken: null,
+      });
+
+      // The cleanup then erases both keys and forgets the source.
+      erase.mockClear();
+      await due();
+      await expect(new CleanImportSources(cleanup, objects).execute({ signal })).resolves.toEqual({
+        erased: 1,
+        failures: 0,
+      });
+      expect(erase).toHaveBeenCalledExactlyOnceWith(
+        { organizationId: importOrganizationId, uploadId },
+        signal,
+      );
+      expect(await rows(system, uploadId)).toEqual([]);
+    });
+
+    it('keeps an ambiguous promotion until its lease has passed, then cleans up both keys', async () => {
+      const { system, signTransfer, read, remove, promote, erase, cleanup, objects } = fixtures();
+      const uploadId = nextUploadId();
+      await asUploader(importOrganizationId, () => signTransfer.execute(declaration(uploadId)));
+      promote.mockRejectedValueOnce(new ImportSourceUnavailable());
+      await expect(
+        asTaskService(importOrganizationId, () =>
+          read.execute({ organizationId: importOrganizationId, uploadId, signal }),
+        ),
+      ).rejects.toBeInstanceOf(ImportSourceUnavailable);
+      const [ambiguous] = await rows(system, uploadId);
+      expect(ambiguous?.promotionToken).not.toBeNull();
       await asTaskService(importOrganizationId, () =>
         remove.execute({ organizationId: importOrganizationId, uploadId, signal }),
       );
@@ -2665,37 +2739,25 @@ describe('storage-service wiring', () => {
       await due();
       expect(await cleanup.claim(20, 300_000)).toEqual([]);
 
-      // The copy lands after the deletion: nothing is published and the promotion stays recorded.
-      finishCopy();
-      expect(await refusal(reading)).toBe('not-found');
-      const [ambiguous] = await rows(system, uploadId);
-      expect(ambiguous).toMatchObject({ status: 'deleted', storedEtag: null });
-      expect(ambiguous?.promotionStartedAt).not.toBeNull();
-      expect(await cleanup.claim(20, 300_000)).toEqual([]);
-
-      // Once the promotion has surely ended, the cleanup erases both keys and forgets the source.
       await system.run(({ db }) =>
         db
           .update(importSources)
           .set({ promotionStartedAt: new Date(Date.now() - 180_000) })
           .where(eq(importSources.uploadId, uploadId)),
       );
-      erase.mockClear();
       const [lease] = await cleanup.claim(20, 300_000);
       if (lease === undefined) throw new Error('The settled source was not claimed.');
       expect(lease.leasedUntil.getTime()).toBeGreaterThan(Date.now() + 290_000);
       expect(
         await cleanup.forget({ ...lease, leasedUntil: new Date(lease.leasedUntil.getTime() + 1) }),
       ).toBe(false);
+      erase.mockClear();
       await due();
       await expect(new CleanImportSources(cleanup, objects).execute({ signal })).resolves.toEqual({
         erased: 1,
         failures: 0,
       });
-      expect(erase).toHaveBeenCalledExactlyOnceWith(
-        { organizationId: importOrganizationId, uploadId },
-        signal,
-      );
+      expect(erase).toHaveBeenCalledOnce();
       expect(await rows(system, uploadId)).toEqual([]);
     });
 
@@ -2741,7 +2803,7 @@ describe('storage-service wiring', () => {
       await system.run(({ db }) =>
         db
           .update(importSources)
-          .set({ promotionStartedAt: new Date() })
+          .set({ promotionToken: randomUUID(), promotionStartedAt: new Date() })
           .where(eq(importSources.uploadId, uploadId)),
       );
       await expect(
@@ -2751,7 +2813,7 @@ describe('storage-service wiring', () => {
       await system.run(({ db }) =>
         db
           .update(importSources)
-          .set({ promotionStartedAt: null })
+          .set({ promotionToken: null, promotionStartedAt: null })
           .where(eq(importSources.uploadId, uploadId)),
       );
       await expect(
@@ -2762,6 +2824,99 @@ describe('storage-service wiring', () => {
       ).resolves.toEqual({ done: true });
       expect(eraseOrganization).toHaveBeenCalledWith(deletedOrganizationId, signal);
       expect(await rows(system, uploadId)).toEqual([]);
+    });
+
+    it('fences at start-up an organization deleted before the import sources existed', async () => {
+      const { system, work, signTransfer, eraseOrganization, objects } = fixtures();
+      const uploadId = nextUploadId();
+      // A source signed before the deletion was recorded without its import fence, as by a
+      // release before this one or an older replica after a rollback.
+      await asUploader(upgradedOrganizationId, () =>
+        signTransfer.execute(declaration(uploadId, upgradedOrganizationId)),
+      );
+      const deletedAt = new Date(Date.now() - 86_400_000);
+      await system.run(({ db }) =>
+        db.insert(organizationDeletions).values({
+          organizationId: upgradedOrganizationId,
+          status: 'deleted',
+          deletionSequence: 0,
+          deletedAt,
+          eraseAfter: deletedAt,
+          erasurePhase: 'done',
+          erasedAt: deletedAt,
+        }),
+      );
+      expect(
+        await system.run(({ db }) =>
+          db
+            .select()
+            .from(importSourceOrganizationFences)
+            .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+        ),
+      ).toEqual([]);
+
+      await service().get(ReconcileImportSourceFencesHandler).onApplicationBootstrap();
+      const [fence] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(fence?.erasedAt).toBeNull();
+      expect(fence?.eraseAfter.getTime()).toBeGreaterThan(Date.now() + 540_000);
+      expect((await rows(system, uploadId))[0]?.status).toBe('deleted');
+      expect(
+        await refusal(
+          asUploader(upgradedOrganizationId, () =>
+            signTransfer.execute(declaration(nextUploadId(), upgradedOrganizationId)),
+          ),
+        ),
+      ).toBe('upload-expired');
+      // A second start-up keeps the fence as it is.
+      await service().get(ReconcileImportSourceFencesHandler).onApplicationBootstrap();
+      const [kept] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(kept?.eraseAfter).toEqual(fence?.eraseAfter);
+
+      // Once due, the cleanup job erases its import objects and sources, then records it.
+      await system.run(({ db }) =>
+        db
+          .update(importSourceOrganizationFences)
+          .set({ eraseAfter: new Date(Date.now() - 1_000) })
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      const fenced = new EraseFencedOrganizations(
+        new DrizzleImportSourceFenceQueue(system),
+        new EraseOrganizationImportSources(work, objects),
+      );
+      await expect(
+        fenced.execute({
+          signal,
+          inOrganization: (organizationId, run) =>
+            runWithOrganizationContext(
+              { organizationId, actor: { type: 'system', id: null }, role: null, scopes: [] },
+              run,
+            ),
+        }),
+      ).resolves.toMatchObject({ erased: 1, failures: 0 });
+      expect(eraseOrganization).toHaveBeenCalledWith(upgradedOrganizationId, signal);
+      expect(await rows(system, uploadId)).toEqual([]);
+      const [finished] = await system.run(({ db }) =>
+        db
+          .select()
+          .from(importSourceOrganizationFences)
+          .where(eq(importSourceOrganizationFences.organizationId, upgradedOrganizationId)),
+      );
+      expect(finished?.erasedAt).not.toBeNull();
+      await system.run(({ db }) =>
+        db
+          .delete(organizationDeletions)
+          .where(eq(organizationDeletions.organizationId, upgradedOrganizationId)),
+      );
     });
   });
 

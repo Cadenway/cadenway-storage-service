@@ -162,6 +162,7 @@ describe('appConfigSchema', () => {
     const taskKey = { ...billingKey, kid: 'task-service-current' };
     const config = loadConfig(appConfigSchema, {
       ...complete,
+      ...configuredStorage,
       STORAGE_IMPORTS_ENABLED: 'true',
       TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: JSON.stringify(taskKey),
     });
@@ -181,7 +182,7 @@ describe('appConfigSchema', () => {
   });
 
   it('refuses to serve the import sources without trusting the task-service issuer', () => {
-    const enabled = { ...complete, STORAGE_IMPORTS_ENABLED: 'true' };
+    const enabled = { ...complete, ...configuredStorage, STORAGE_IMPORTS_ENABLED: 'true' };
     expect(() => loadConfig(appConfigSchema, enabled)).toThrow(/STORAGE_IMPORTS_ENABLED/u);
 
     const taskKey = { ...billingKey, kid: 'task-service-current' };
@@ -193,6 +194,15 @@ describe('appConfigSchema', () => {
       }),
     });
     expect(explicit.STORAGE_IMPORTS_ENABLED).toBe(true);
+
+    // The import sources also require object storage.
+    const withoutStorage = { ...complete, STORAGE_IMPORTS_ENABLED: 'true' };
+    expect(() =>
+      loadConfig(appConfigSchema, {
+        ...withoutStorage,
+        TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS: JSON.stringify(taskKey),
+      }),
+    ).toThrow(/object storage/u);
   });
 
   it('reports invalid Billing settings without exposing their values', () => {

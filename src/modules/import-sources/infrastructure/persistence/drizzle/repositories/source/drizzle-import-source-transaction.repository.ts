@@ -1,5 +1,7 @@
 import type { TransactionScope } from '@cadenway/nest-common/database';
-import { and, eq, inArray, isNotNull, ne, sql, type SQL } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
+
+import { and, eq, inArray, isNotNull, ne, not, sql, type SQL } from 'drizzle-orm';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 
 import type { ImportSourceCapability } from '../../../../../application/models/source/import-source-capability.model.js';
@@ -8,7 +10,7 @@ import type { ImportSourceTransaction } from '../../../../../application/models/
 import { ImportSourceUnavailable } from '../../../../../application/ports/outbound/transactions/source/import-source-unit-of-work.port.js';
 import { ImportSource } from '../../../../../domain/aggregates/source/import-source.aggregate.js';
 import {
-  IMPORT_SOURCE_PROMOTION_SETTLE_MS,
+  IMPORT_SOURCE_PROMOTION_LEASE_MS,
   IMPORT_SOURCE_TRANSFER_SETTLE_MS,
 } from '../../../../../domain/policies/source/import-source-file.policy.js';
 import type { ImportSourceSnapshot } from '../../../../../domain/value-objects/source/import-source-snapshot.value-object.js';
@@ -19,6 +21,9 @@ import {
 } from '../../schemas/source/import-sources.schema.js';
 
 type Row = typeof importSources.$inferSelect;
+
+/** No promotion, or one whose lease has passed: it has surely ended. */
+const promotionFree = sql`(${importSources.promotionToken} is null or ${importSources.promotionStartedAt} <= statement_timestamp() - make_interval(secs => ${IMPORT_SOURCE_PROMOTION_LEASE_MS / 1_000}))`;
 
 /** Binds a receipt to everything a replay must repeat. */
 function receiptBinding(source: ImportSourceSnapshot): string {
@@ -197,37 +202,68 @@ export class DrizzleImportSourceTransaction implements ImportSourceTransaction {
     });
   }
 
-  /** Records the start of a promotion; a concurrent one refreshes it. */
-  public async beginPromotion(uploadId: string): Promise<void> {
-    await this.update(uploadId, { promotionStartedAt: sql`statement_timestamp()` });
+  /** Claims the promotion unless another owner holds a live lease. */
+  public async claimPromotion(uploadId: string): Promise<string | null> {
+    const token = randomUUID();
+    const claimed = await this.scope.db
+      .update(importSources)
+      .set({
+        promotionToken: token,
+        promotionStartedAt: sql`statement_timestamp()`,
+        updatedAt: sql`statement_timestamp()`,
+      })
+      .where(and(this.matches(uploadId), promotionFree))
+      .returning({ uploadId: importSources.uploadId });
+    return claimed.length === 1 ? token : null;
   }
 
-  /** Publishes the stored copy and ends the promotion. */
-  public async completePromotion(source: ImportSource, storedEtag: string): Promise<void> {
+  /** Publishes the stored copy and ends the promotion, only for its owner. */
+  public async completePromotion(
+    source: ImportSource,
+    token: string,
+    storedEtag: string,
+  ): Promise<boolean> {
     const snapshot = source.snapshot;
     this.requireOwnOrganization(snapshot.organizationId);
     if (snapshot.status !== 'stored' || storedEtag === '') throw new ImportSourceUnavailable();
-    await this.update(snapshot.uploadId, {
-      status: snapshot.status,
-      storedEtag,
-      promotionStartedAt: null,
-    });
+    const completed = await this.scope.db
+      .update(importSources)
+      .set({
+        status: snapshot.status,
+        storedEtag,
+        promotionToken: null,
+        promotionStartedAt: null,
+        updatedAt: sql`statement_timestamp()`,
+      })
+      .where(and(this.matches(snapshot.uploadId), eq(importSources.promotionToken, token)))
+      .returning({ uploadId: importSources.uploadId });
+    return completed.length === 1;
   }
 
-  /** Ends a promotion that published nothing. */
-  public async abandonPromotion(uploadId: string): Promise<void> {
-    await this.update(uploadId, { promotionStartedAt: null });
+  /** Ends the promotion of its owner only. */
+  public async releasePromotion(uploadId: string, token: string): Promise<void> {
+    await this.scope.db
+      .update(importSources)
+      .set({
+        promotionToken: null,
+        promotionStartedAt: null,
+        updatedAt: sql`statement_timestamp()`,
+      })
+      .where(and(this.matches(uploadId), eq(importSources.promotionToken, token)));
   }
 
-  /** Fences the organization exclusively and deletes all its sources. */
-  public async fenceOrganization(now: Date): Promise<void> {
+  /** Fences the organization exclusively, once, and deletes all its sources. */
+  public async fenceOrganization(now: Date, eraseAfter: Date): Promise<void> {
     await this.scope.db.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${this.fenceKey()}, 0))`,
     );
-    await this.scope.db
+    const fenced = await this.scope.db
       .insert(importSourceOrganizationFences)
-      .values({ organizationId: this.organizationId })
-      .onConflictDoNothing();
+      .values({ organizationId: this.organizationId, eraseAfter })
+      .onConflictDoNothing()
+      .returning({ organizationId: importSourceOrganizationFences.organizationId });
+    // An existing fence already deleted every source, and none was signed since.
+    if (fenced.length === 0) return;
     await this.scope.db
       .update(importSources)
       .set({
@@ -243,7 +279,7 @@ export class DrizzleImportSourceTransaction implements ImportSourceTransaction {
       );
   }
 
-  /** Whether a promotion of the organization started too recently to have surely ended. */
+  /** Whether a promotion of the organization holds a live lease. */
   public async promotionInFlight(): Promise<boolean> {
     const [row] = await this.scope.db
       .select({ uploadId: importSources.uploadId })
@@ -251,8 +287,8 @@ export class DrizzleImportSourceTransaction implements ImportSourceTransaction {
       .where(
         and(
           eq(importSources.organizationId, this.organizationId),
-          isNotNull(importSources.promotionStartedAt),
-          sql`${importSources.promotionStartedAt} > statement_timestamp() - make_interval(secs => ${IMPORT_SOURCE_PROMOTION_SETTLE_MS / 1_000})`,
+          isNotNull(importSources.promotionToken),
+          not(promotionFree),
         ),
       )
       .limit(1);

@@ -508,6 +508,7 @@ describe('Garage-backed attachment transfers', () => {
       contentType: 'text/csv',
       sizeBytes: csv.length,
     };
+    await importStore.verifyErasureAccess();
     const now = new Date();
     const capability = await importStore.sign({
       ...source,
@@ -526,10 +527,13 @@ describe('Garage-backed attachment transfers', () => {
       (await upload(capability, new Uint8Array(csv.length + 1))).status,
     ).toBeGreaterThanOrEqual(400);
 
-    // A rejected first transfer publishes nothing; the corrected one under the same grant passes.
+    // Rejected first transfers publish nothing; the corrected one under the same grant passes.
     const binary = Buffer.alloc(csv.length, 0x41);
     binary[3] = 0;
     expect((await upload(capability, binary)).status).toBe(204);
+    await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
+    const json = Buffer.from(`[${' '.repeat(csv.length - 2)}]`);
+    expect((await upload(capability, json)).status).toBe(204);
     await expect(importStore.promote(source, signal)).resolves.toEqual({ status: 'mismatch' });
     await expect(
       client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: storedKey })),

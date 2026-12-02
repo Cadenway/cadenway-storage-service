@@ -25,7 +25,10 @@
 #
 # STORAGE_IMPORTS_ENABLED serves the import sources (signed transfer for the gateway, read and
 # deletion for task-service); TASK_SERVICE_INTERNAL_TOKEN_PUBLIC_JWKS is the public key of the
-# task-service issuer, required once it is true. Their cleanup runs whenever object storage is set.
+# task-service issuer, required once it is true. Before it is true, grant the erasure permissions of
+# .env.example on the import-sources/* prefix: signings answer 503 until s3:GetBucketVersioning (and,
+# on a versioned bucket, s3:ListBucketVersions) succeeds. Their cleanup runs whenever object storage
+# is set.
 #
 # The S3_* variables are the object storage of the attachments, each from STORAGE_S3_* in
 # cadenway-ops. S3_ENDPOINT is where the service reaches it; S3_PUBLIC_ENDPOINT is the host the

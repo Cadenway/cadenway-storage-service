@@ -40,30 +40,49 @@ function unused(): Promise<never> {
   return Promise.reject(new Error('unused'));
 }
 
+/** One row with a single-owner promotion claim, as the repository keeps it. */
 function setUp(initial: ImportSource | null, storedEtag: string | null = null) {
-  let row = initial;
-  let published = storedEtag;
+  const state = {
+    row: initial,
+    storedEtag,
+    owner: null as string | null,
+    tokens: 0,
+  };
   const events: string[] = [];
   const store: ImportSourceTransaction = {
     find: unused,
-    lock: () => Promise.resolve(row === null ? null : { source: row, storedEtag: published }),
+    lock: () =>
+      Promise.resolve(
+        state.row === null ? null : { source: state.row, storedEtag: state.storedEtag },
+      ),
     readCapability: unused,
     isOrganizationFenced: unused,
     insert: unused,
     insertTombstone: unused,
     save: unused,
-    beginPromotion: () => {
-      events.push('begin');
-      return Promise.resolve();
+    claimPromotion: () => {
+      if (state.owner !== null) {
+        events.push('busy');
+        return Promise.resolve(null);
+      }
+      state.tokens += 1;
+      state.owner = `token-${String(state.tokens)}`;
+      events.push(`claim ${state.owner}`);
+      return Promise.resolve(state.owner);
     },
-    completePromotion: (source, tag) => {
-      events.push('complete');
-      row = source;
-      published = tag;
-      return Promise.resolve();
+    completePromotion: (source, token, tag) => {
+      if (state.owner !== token) return Promise.resolve(false);
+      events.push(`complete ${token}`);
+      state.row = source;
+      state.storedEtag = tag;
+      state.owner = null;
+      return Promise.resolve(true);
     },
-    abandonPromotion: () => {
-      events.push('abandon');
+    releasePromotion: (_uploadId, token) => {
+      if (state.owner === token) {
+        events.push(`release ${token}`);
+        state.owner = null;
+      }
       return Promise.resolve();
     },
     fenceOrganization: unused,
@@ -83,15 +102,20 @@ function setUp(initial: ImportSource | null, storedEtag: string | null = null) {
   });
   const open = vi.fn<ImportSourceObjects['open']>().mockResolvedValue(content);
   const objects: ImportSourceObjects = {
+    verifyErasureAccess: () => Promise.resolve(),
     sign: unused,
     promote,
     open,
     erase: unused,
     eraseOrganization: unused,
   };
-  const clock = { now: vi.fn(() => now) };
-  const deleteRow = () => {
-    if (row !== null) row = row.delete(now);
+  let elapsed = 0;
+  const clock = {
+    now: vi.fn(() => new Date(now.getTime() + elapsed)),
+    sleep: vi.fn((ms: number) => {
+      elapsed += ms;
+      return Promise.resolve();
+    }),
   };
   return {
     useCase: new ReadImportSource(work, objects, clock),
@@ -99,7 +123,7 @@ function setUp(initial: ImportSource | null, storedEtag: string | null = null) {
     open,
     events,
     clock,
-    deleteRow,
+    state,
   };
 }
 
@@ -116,13 +140,13 @@ async function reason(work: Promise<unknown>): Promise<string> {
 describe('ReadImportSource', () => {
   const signal = new AbortController().signal;
 
-  it('records the promotion before the copy and publishes the copy before streaming it', async () => {
+  it('claims the promotion before the copy and publishes the copy before streaming it', async () => {
     const { useCase, promote, open, events } = setUp(pending);
 
     await expect(useCase.execute({ organizationId, uploadId, signal })).resolves.toEqual({
       content,
     });
-    expect(events).toEqual(['begin', 'commit', 'copy', 'complete', 'commit']);
+    expect(events).toEqual(['claim token-1', 'commit', 'copy', 'complete token-1', 'commit']);
     expect(promote).toHaveBeenCalledExactlyOnceWith(target, signal);
     expect(open).toHaveBeenCalledExactlyOnceWith({ ...target, etag }, signal);
   });
@@ -134,6 +158,32 @@ describe('ReadImportSource', () => {
     expect(promote).not.toHaveBeenCalled();
     expect(events).toEqual(['commit']);
     expect(open).toHaveBeenCalledExactlyOnceWith({ ...target, etag }, signal);
+  });
+
+  it('waits for another live promotion and streams the copy it published', async () => {
+    const { useCase, promote, events, state, clock } = setUp(pending);
+    state.owner = 'other-reader';
+    clock.sleep.mockImplementationOnce(() => {
+      state.owner = null;
+      state.row = pending.store();
+      state.storedEtag = etag;
+      return Promise.resolve();
+    });
+
+    await useCase.execute({ organizationId, uploadId, signal });
+    expect(promote).not.toHaveBeenCalled();
+    expect(events).toEqual(['busy', 'commit', 'commit']);
+  });
+
+  it('answers unavailable when another promotion is still live after 20 seconds', async () => {
+    const { useCase, promote, state, clock } = setUp(pending);
+    state.owner = 'other-reader';
+
+    await expect(useCase.execute({ organizationId, uploadId, signal })).rejects.toBeInstanceOf(
+      ImportSourceUnavailable,
+    );
+    expect(promote).not.toHaveBeenCalled();
+    expect(clock.sleep).toHaveBeenCalledTimes(80);
   });
 
   it('answers not found for an unknown, deleted or expired source without touching storage', async () => {
@@ -156,39 +206,57 @@ describe('ReadImportSource', () => {
     }
   });
 
-  it('ends a promotion that published nothing and tells why', async () => {
+  it('releases its own promotion once nothing was published and tells why', async () => {
     for (const [status, expected] of [
       ['missing', 'upload-not-ready'],
       ['mismatch', 'upload-metadata-mismatch'],
     ] as const) {
-      const { useCase, promote, events, open } = setUp(pending);
+      const { useCase, promote, events, open, state } = setUp(pending);
       promote.mockResolvedValueOnce({ status });
 
       expect(await reason(useCase.execute({ organizationId, uploadId, signal }))).toBe(expected);
-      expect(events).toEqual(['begin', 'commit', 'abandon', 'commit']);
+      expect(events).toEqual(['claim token-1', 'commit', 'release token-1', 'commit']);
+      expect(state.owner).toBeNull();
       expect(open).not.toHaveBeenCalled();
     }
   });
 
-  it('keeps an ambiguous promotion recorded for the cleanup to wait on', async () => {
-    const { useCase, promote, events } = setUp(pending);
+  it('keeps an ambiguous promotion claimed for the cleanup to wait on', async () => {
+    const { useCase, promote, events, state } = setUp(pending);
     promote.mockRejectedValueOnce(new ImportSourceUnavailable());
 
     await expect(useCase.execute({ organizationId, uploadId, signal })).rejects.toBeInstanceOf(
       ImportSourceUnavailable,
     );
-    expect(events).toEqual(['begin', 'commit']);
+    expect(events).toEqual(['claim token-1', 'commit']);
+    expect(state.owner).toBe('token-1');
   });
 
-  it('publishes nothing for a source deleted during its copy', async () => {
-    const { useCase, promote, events, deleteRow, open } = setUp(pending);
+  it('releases its promotion and publishes nothing for a source deleted during the copy', async () => {
+    const { useCase, promote, events, state, open } = setUp(pending);
     promote.mockImplementationOnce(() => {
-      deleteRow();
+      if (state.row !== null) state.row = state.row.delete(now);
       return Promise.resolve({ status: 'stored', etag });
     });
 
     expect(await reason(useCase.execute({ organizationId, uploadId, signal }))).toBe('not-found');
-    expect(events).toEqual(['begin', 'commit']);
+    expect(events).toEqual(['claim token-1', 'commit', 'release token-1', 'commit']);
+    expect(state.storedEtag).toBeNull();
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it('never completes a promotion another owner took over after its lease', async () => {
+    const { useCase, promote, state, events } = setUp(pending);
+    promote.mockImplementationOnce(() => {
+      // The lease passed and a second read took the promotion over and published its copy.
+      state.owner = null;
+      state.row = pending.store();
+      state.storedEtag = '"published-by-the-other-reader"';
+      return Promise.resolve({ status: 'stored', etag });
+    });
+
+    await useCase.execute({ organizationId, uploadId, signal });
+    expect(events).not.toContain('complete token-1');
+    expect(state.storedEtag).toBe('"published-by-the-other-reader"');
   });
 });

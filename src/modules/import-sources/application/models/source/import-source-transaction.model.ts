@@ -38,23 +38,33 @@ export interface ImportSourceTransaction {
   /** Saves the status and cleanup time of a locked source. */
   save(source: ImportSource): Promise<void>;
 
-  /** Records, before any copy, that a promotion of the locked source may be in flight. */
-  beginPromotion(uploadId: string): Promise<void>;
-
-  /** Publishes the stored copy of the locked source and ends its promotion. */
-  completePromotion(source: ImportSource, storedEtag: string): Promise<void>;
-
-  /** Ends a promotion that definitely published nothing. */
-  abandonPromotion(uploadId: string): Promise<void>;
+  /**
+   * Claims the single promotion of the locked source before any copy, unless another one holds a
+   * live lease. An expired lease is taken over: its promotion has surely ended.
+   *
+   * @returns The owner token, or 
+ull while another promotion holds the lease.
+   */
+  claimPromotion(uploadId: string): Promise<string | null>;
 
   /**
-   * Fences the organization deleted for good: no source can be signed any more, and every source
-   * is deleted with its cleanup due at once. Holds the fence exclusively until the transaction
-   * ends.
+   * Publishes the stored copy of the locked source and ends the promotion of 	oken.
+   *
+   * @returns False when 	oken no longer owns the promotion.
    */
-  fenceOrganization(now: Date): Promise<void>;
+  completePromotion(source: ImportSource, token: string, storedEtag: string): Promise<boolean>;
 
-  /** Whether a promotion of the organization may still be writing its copy. */
+  /** Ends the promotion of 	oken once its outcome is known; another owner's is left alone. */
+  releasePromotion(uploadId: string, token: string): Promise<void>;
+
+  /**
+   * Fences the organization deleted for good: no source can be signed any more, every source is
+   * deleted with its cleanup due at once, and the erasure of its import objects is scheduled after
+   * raseAfter. Holds the fence exclusively until the transaction ends; an existing fence is kept.
+   */
+  fenceOrganization(now: Date, eraseAfter: Date): Promise<void>;
+
+  /** Whether a promotion of the organization holds a live lease and may still write its copy. */
   promotionInFlight(): Promise<boolean>;
 
   /**

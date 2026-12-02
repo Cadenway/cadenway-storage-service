@@ -19,8 +19,8 @@ const instant = (name: string) => timestamp(name, { withTimezone: true, precisio
  * Temporary files uploaded for an import, one row per task-service upload id of an organization:
  * a signed source with its encrypted original response, or the tombstone of an upload id deleted
  * before any signing (no declaration, `deleted`). The first signing and a deletion contend on its
- * primary key. `promotion_started_at` records a promotion that may still be copying the stored
- * object. Written in the tenant transaction of the organization; the cleanup job claims due rows
+ * primary key. `promotion_token` and `promotion_started_at` hold the single owner of a promotion,
+ * which may be copying the stored object until its lease has passed. Written in the tenant transaction of the organization; the cleanup job claims due rows
  * in system transactions and deletes them once their objects are erased. No quota or Billing usage
  * reads it.
  */
@@ -41,6 +41,7 @@ export const importSources = pgTable(
     ciphertext: bytea('ciphertext'),
     authTag: bytea('auth_tag'),
     storedEtag: text('stored_etag'),
+    promotionToken: uuid('promotion_token'),
     promotionStartedAt: instant('promotion_started_at'),
     cleanupAfter: instant('cleanup_after').notNull(),
     createdAt: instant('created_at').notNull().defaultNow(),
@@ -66,6 +67,10 @@ export const importSources = pgTable(
       sql`octet_length(${t.nonce}) = 12 and octet_length(${t.authTag}) = 16`,
     ),
     check(
+      'import_sources_promotion_check',
+      sql`(${t.promotionToken} is null) = (${t.promotionStartedAt} is null)`,
+    ),
+    check(
       'import_sources_stored_check',
       sql`(${t.status} <> 'stored' or ${t.storedEtag} is not null) and (${t.storedEtag} is null or ${t.uploaderUserId} is not null)`,
     ),
@@ -74,17 +79,25 @@ export const importSources = pgTable(
 );
 
 /**
- * Organizations deleted for good: no import source is signed in them any more. Written in the
- * tenant transaction that records the deletion; never removed.
+ * Organizations deleted for good: no import source is signed in them any more, and their import
+ * objects are erased once `erase_after` has passed (`erased_at` then set). Written in the tenant
+ * transaction that records the deletion, or by the start-up reconciliation of the deletions recorded
+ * before; the cleanup job leases due rows in system transactions. Never removed.
  */
 export const importSourceOrganizationFences = pgTable(
   'import_source_organization_fences',
   {
     organizationId: uuid('organization_id').notNull(),
     fencedAt: instant('fenced_at').notNull().defaultNow(),
+    eraseAfter: instant('erase_after').notNull(),
+    erasedAt: instant('erased_at'),
+    leasedUntil: instant('leased_until'),
   },
   (t) => [
     primaryKey({ name: 'import_source_organization_fences_pkey', columns: [t.organizationId] }),
+    index('import_source_organization_fences_due_idx')
+      .on(sql`coalesce(${t.leasedUntil}, ${t.eraseAfter})`, t.organizationId)
+      .where(sql`${t.erasedAt} is null`),
     organizationPolicy('import_source_organization_fences_organization_isolation'),
   ],
 );

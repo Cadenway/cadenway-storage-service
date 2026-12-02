@@ -8,9 +8,11 @@ import { FenceOrganizationLogo } from '../../../../../profile-media/public/media
 import { EraseOrganizationLogo } from '../../../../../profile-media/public/media/erase-organization-logo.js';
 import type { OrganizationDataEraser } from '../../../../application/ports/outbound/storage/deletion/organization-data-eraser.port.js';
 import type { OrganizationDataFence } from '../../../../application/ports/outbound/storage/deletion/organization-data-fence.port.js';
+import type { OrganizationImportFence } from '../../../../application/ports/outbound/storage/deletion/organization-import-fence.port.js';
 import {
   ORGANIZATION_DATA_ERASER,
   ORGANIZATION_DATA_FENCE,
+  ORGANIZATION_IMPORT_FENCE,
 } from '../../../tokens/deletion/organization-deletion.token.js';
 
 /**
@@ -63,6 +65,17 @@ export const organizationDataEraserProvider: FactoryProvider<OrganizationDataEra
         case 'attachment-records':
           return (await attachments.execute({ organizationId, phase: 'records', signal })).done;
       }
+    },
+  }),
+};
+
+/** Confirms the import fence alone, for the start-up reconciliation of recorded deletions. */
+export const organizationImportFenceProvider: FactoryProvider<OrganizationImportFence> = {
+  provide: ORGANIZATION_IMPORT_FENCE,
+  inject: [FenceOrganizationImportSources],
+  useFactory: (importSources: FenceOrganizationImportSources): OrganizationImportFence => ({
+    async fence(organizationId) {
+      await importSources.execute({ organizationId });
     },
   }),
 };

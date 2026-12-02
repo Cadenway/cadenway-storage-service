@@ -22,6 +22,7 @@ function setUp(pages: readonly (readonly ImportSourceCleanupLease[])[]) {
   const forget = vi.fn<ImportSourceCleanup['forget']>().mockResolvedValue(true);
   const erase = vi.fn<ImportSourceObjects['erase']>().mockResolvedValue(undefined);
   const objects: ImportSourceObjects = {
+    verifyErasureAccess: () => Promise.resolve(),
     sign: () => Promise.reject(new Error('unused')),
     promote: () => Promise.reject(new Error('unused')),
     open: () => Promise.reject(new Error('unused')),

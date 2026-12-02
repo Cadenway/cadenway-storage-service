@@ -25,9 +25,9 @@ function setUp() {
     insert: unused,
     insertTombstone: unused,
     save: unused,
-    beginPromotion: unused,
+    claimPromotion: unused,
     completePromotion: unused,
-    abandonPromotion: unused,
+    releasePromotion: unused,
     fenceOrganization: fence,
     promotionInFlight,
     forgetOrganizationSources: forget,
@@ -40,6 +40,7 @@ function setUp() {
   };
   const eraseOrganization = vi.fn<ImportSourceObjects['eraseOrganization']>();
   const objects: ImportSourceObjects = {
+    verifyErasureAccess: () => Promise.resolve(),
     sign: unused,
     promote: unused,
     open: unused,
@@ -48,7 +49,10 @@ function setUp() {
   };
   return {
     erase: new EraseOrganizationImportSources(work, objects),
-    fenceUseCase: new FenceOrganizationImportSources(work, { now: () => now }),
+    fenceUseCase: new FenceOrganizationImportSources(work, {
+      now: () => now,
+      sleep: () => Promise.resolve(),
+    }),
     promotionInFlight,
     forget,
     fence,
@@ -84,10 +88,10 @@ describe('EraseOrganizationImportSources', () => {
     expect(forget).toHaveBeenCalledWith(100);
   });
 
-  it('fences the organization in its tenant transaction', async () => {
+  it('fences the organization and schedules the erasure of its objects ten minutes later', async () => {
     const { fenceUseCase, fence } = setUp();
 
     await fenceUseCase.execute({ organizationId });
-    expect(fence).toHaveBeenCalledExactlyOnceWith(now);
+    expect(fence).toHaveBeenCalledExactlyOnceWith(now, new Date('2026-11-20T14:10:00.000Z'));
   });
 });

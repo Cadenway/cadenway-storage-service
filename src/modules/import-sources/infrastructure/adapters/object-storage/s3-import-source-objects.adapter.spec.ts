@@ -200,6 +200,51 @@ describe('S3ImportSourceObjects', () => {
     );
   });
 
+  it('publishes nothing when the first bytes contradict the declared media type', async () => {
+    const json = Buffer.from('{"boards":[]}');
+    const { handle, objects } = fixture();
+    handle
+      .mockResolvedValueOnce(response(404))
+      .mockResolvedValueOnce(head(json.length))
+      .mockResolvedValueOnce(firstBytes(json));
+
+    await expect(objects.promote({ ...source, sizeBytes: json.length }, signal)).resolves.toEqual({
+      status: 'mismatch',
+    });
+    expect(requests(handle).map(({ method }) => method)).toEqual(['HEAD', 'HEAD', 'GET']);
+  });
+
+  it('verifies the erasure permissions once and retries a failed verification', async () => {
+    const versioning = (status: string): HandlerResponse =>
+      response(
+        200,
+        { 'content-type': 'application/xml' },
+        Buffer.from(
+          `<VersioningConfiguration><Status>${status}</Status></VersioningConfiguration>`,
+        ),
+      );
+    const { handle, objects } = fixture();
+    handle
+      .mockResolvedValueOnce(response(403))
+      .mockResolvedValueOnce(versioning('Enabled'))
+      .mockResolvedValueOnce(
+        response(
+          200,
+          { 'content-type': 'application/xml' },
+          Buffer.from('<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>'),
+        ),
+      );
+
+    await expect(objects.verifyErasureAccess(signal)).rejects.toBeInstanceOf(
+      ImportSourceUnavailable,
+    );
+    await objects.verifyErasureAccess(signal);
+    await objects.verifyErasureAccess(signal);
+    const sent = requests(handle);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]?.query).toMatchObject({ prefix: 'import-sources/', 'max-keys': '1' });
+  });
+
   it('streams the published copy bound to its entity tag', async () => {
     const { handle, objects } = fixture();
     handle.mockResolvedValueOnce(object(csv));

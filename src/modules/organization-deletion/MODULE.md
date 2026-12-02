@@ -103,6 +103,11 @@ goes on; the cursor moves past a page only once each of its tombstones is applie
 the list is full the run stops before the failed tombstone, whose page the next run reads again. Organization calls
 run outside any transaction.
 
+At every start-up, before the service accepts requests and whatever
+`STORAGE_ORGANIZATION_DELETION_ENABLED` says, `ReconcileImportSourceFences` pages through the
+organizations recorded as deleted (100 at a time) and confirms the import fence of each through the
+public `FenceOrganizationImportSources`, in its tenant context. A failure stops the start-up.
+
 ## Decisions
 
 - `STORAGE_ORGANIZATION_DELETION_ENABLED` (default `false`) subscribes the durables and schedules

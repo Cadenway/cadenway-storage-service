@@ -22,10 +22,10 @@ toward no storage quota and appears in no Billing usage snapshot or Search proje
 
 ## Owned tables
 
-| Table                               | Purpose                                                                  |
-| ----------------------------------- | ------------------------------------------------------------------------ |
-| `import_sources`                    | Source or tombstone, status, promotion marker, stored ETag, sealed grant |
-| `import_source_organization_fences` | Organizations deleted for good, where nothing is signed any more         |
+| Table                               | Purpose                                                                           |
+| ----------------------------------- | --------------------------------------------------------------------------------- |
+| `import_sources`                    | Source or tombstone, status, promotion owner and lease, stored ETag, sealed grant |
+| `import_source_organization_fences` | Organizations deleted for good: no signing, erasure due, erased, lease            |
 
 Forced row-level security isolates each organization.
 
@@ -43,6 +43,17 @@ Every route requires the organization of the token and answers `no-store`. A sou
 organization, deleted or past its retention answers `404 import-source.not-found`. While
 `STORAGE_IMPORTS_ENABLED` is off (the default), the three routes answer `503 storage.unavailable`;
 when it is on, start-up requires the `task-service` issuer in the merged trust map.
+
+### Rollout prerequisite
+
+`STORAGE_IMPORTS_ENABLED=true` requires object storage and the `task-service` issuer at start-up,
+and the first signing of each process verifies, before signing anything, that the credentials can
+erase what a transfer writes: `GetBucketVersioning` on the bucket and, on a versioned bucket,
+`ListObjectVersions` under `import-sources/`. Until it passes, signings answer
+`503 storage.unavailable`; a failure is not cached. The permissions, on the bucket and the
+`import-sources/*` prefix: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket`,
+`s3:GetBucketVersioning`, and on a versioned bucket `s3:GetObjectVersion`,
+`s3:ListBucketVersions` and `s3:DeleteObjectVersion`.
 
 ## Events emitted
 
@@ -69,9 +80,10 @@ None.
   answers `409 import-source.upload-expired`.
 - A deletion of an upload id never signed leaves a tombstone for 48 hours on the same primary key a
   first signing inserts, so a delayed or concurrent first signing is refused.
-- Publication inspects one staged version (length, media type, and no NUL or control character
-  other than tab, line feed, form feed and carriage return in its first KiB) and copies exactly
-  that version, by ETag and version, to the write-once key. A rejected transfer publishes nothing,
+- Publication inspects one staged version (length, media type, no NUL or control character other
+  than tab, line feed, form feed and carriage return in its first KiB, and a first character after
+  an optional BOM and white space that is `{` or `[` for JSON and neither for CSV) and copies
+  exactly that version, by ETag and version, to the write-once key, within one minute. A rejected transfer publishes nothing,
   so a corrected one under the same grant can still pass. Nothing arrived answers
   `409 import-source.upload-not-ready`; a rejected transfer `409 import-source.upload-metadata-mismatch`.
   Task-service judges UTF-8, JSON and CSV.
@@ -87,17 +99,26 @@ is local and runs under the row lock, so concurrent equivalent requests replay t
 instead of answering `request-in-progress`. It also holds the organization's import fence in shared
 mode (`pg_advisory_xact_lock_shared`); the organization fence takes it exclusively.
 
-A first read records `promotion_started_at` in a committed transaction before any copy, then
-records `stored` with the copy's ETag, or clears the marker when nothing was published. An
-ambiguous promotion keeps its marker. The cleanup job `storage.clean-import-sources` claims due
-rows in system transactions, pushing each due time five minutes ahead as a lease, but never a row
-whose promotion started less than two minutes ago; it erases both keys outside the transaction and
-deletes the row only if no deletion moved its due time and no promotion restarted since the claim.
+A promotion has one owner. A read claims it under the row lock, in a committed transaction before
+any copy, with a random `promotion_token` and `promotion_started_at` as a two-minute lease; the
+promotion stops its object storage work within one minute. Only the owner completes it (`stored`
+with the copy's ETag) or releases it once its outcome is known, including when the source was
+deleted during the copy. An ambiguous outcome keeps the claim until the lease has passed, when the
+promotion has surely ended and another read may take it over. A read that finds a live claim polls
+for its outcome for up to 20 seconds, then answers `503 storage.unavailable`. The cleanup job
+`storage.clean-import-sources` claims due rows in system transactions, pushing each due time five
+minutes ahead as a lease, but never a row with a live claim; it erases both keys outside the
+transaction and deletes the row only if no deletion moved its due time and no claim appeared since.
 
 `FenceOrganizationImportSources` joins the tenant transaction that records `organization.deleted.v1`:
-it records the fence and deletes every source. `EraseOrganizationImportSources` waits for any
-recent promotion, erases one page under each prefix of the organization, then forgets the sources
-in batches of 100.
+it records the fence once, with its erasure due ten minutes later, and deletes every source; an
+existing fence is kept. Organization deletion also confirms, at every start-up, the fence of each
+organization recorded as deleted, so deletions recorded before this module existed or by an older
+replica after a rollback are fenced too. The same job leases due fences (five-minute lease, at most
+five organizations and 20 steps each per run) and runs `EraseOrganizationImportSources` in the
+organization's tenant context: it waits for any live promotion, erases one page under each prefix,
+then forgets the sources in batches of 100, and the fence records `erased_at`. The `intake-objects`
+phase of the organization erasure runs the same idempotent step.
 
 ## Decisions
 

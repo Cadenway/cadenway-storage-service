@@ -2,6 +2,7 @@ import {
   CopyObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectVersionsCommand,
   S3Client,
   S3ServiceException,
   type GetObjectCommandOutput,
@@ -28,8 +29,10 @@ import {
   type ImportSourceObjects,
 } from '../../../application/ports/outbound/object-storage/source/import-source-objects.port.js';
 import {
+  IMPORT_SOURCE_PROMOTION_DEADLINE_MS,
   isImportSourceContentType,
   looksLikeImportText,
+  matchesImportMediaType,
   MAX_IMPORT_SOURCE_BYTES,
 } from '../../../domain/policies/source/import-source-file.policy.js';
 
@@ -161,6 +164,9 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
 
   /** Browser endpoint used only to sign multipart policies. */
   private readonly browser: S3Client;
+
+  /** The one successful verification of the erasure permissions, or the one in progress. */
+  private erasureAccess: Promise<void> | undefined;
   // #endregion
 
   // #region Constructor
@@ -185,6 +191,24 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
   // #endregion
 
   // #region Methods
+  /** Reads the bucket's versioning and, when versioned, lists versions under the import prefix. */
+  public verifyErasureAccess(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    this.erasureAccess ??= privateRequest(async () => {
+      const budget = deadline();
+      if (await readS3BucketVersioning(this.storage, this.bucket, budget)) {
+        await this.storage.send(
+          new ListObjectVersionsCommand({ Bucket: this.bucket, Prefix: prefix, MaxKeys: 1 }),
+          { abortSignal: budget },
+        );
+      }
+    }).catch((error: unknown) => {
+      this.erasureAccess = undefined;
+      throw error instanceof ImportSourceUnavailable ? error : new ImportSourceUnavailable();
+    });
+    return this.erasureAccess;
+  }
+
   /** Signs the staging key for the declared media type and exact length, at most five minutes. */
   public async sign(
     input: Parameters<ImportSourceObjects['sign']>[0],
@@ -222,28 +246,32 @@ export class S3ImportSourceObjects implements ImportSourceObjects {
     signal.throwIfAborted();
     requireDeclaration(input.contentType, input.sizeBytes);
     const keys = sourceKeys(input.organizationId, input.uploadId);
+    // The whole promotion ends well inside its lease, so an expired lease means it has ended.
+    const budget = deadline(signal, IMPORT_SOURCE_PROMOTION_DEADLINE_MS);
     try {
       // A change of the staged object or a concurrent copy retries; three rounds settle either.
       for (let attempt = 0; attempt < 3; attempt += 1) {
         // Only an inspected version is ever copied, so a copy already there is a verified one.
-        const stored = await this.head(keys.stored, signal);
+        const stored = await this.head(keys.stored, budget);
         if (stored !== null) {
           if (!matchesDeclaration(stored, input.contentType, input.sizeBytes)) {
             throw new ImportSourceUnavailable();
           }
           return { status: 'stored', etag: entityTag(stored) };
         }
-        const staged = await this.head(keys.staging, signal);
+        const staged = await this.head(keys.staging, budget);
         if (staged === null) return { status: 'missing' };
         if (!matchesDeclaration(staged, input.contentType, input.sizeBytes)) {
           return { status: 'mismatch' };
         }
         const etag = entityTag(staged);
         const versionId = this.versionAware ? immutableS3VersionId(staged.VersionId) : undefined;
-        const first = await this.inspect(keys.staging, etag, versionId, input.sizeBytes, signal);
+        const first = await this.inspect(keys.staging, etag, versionId, input.sizeBytes, budget);
         if (first === null) continue;
-        if (!looksLikeImportText(first)) return { status: 'mismatch' };
-        await this.copy(keys, etag, versionId, signal);
+        if (!looksLikeImportText(first) || !matchesImportMediaType(input.contentType, first)) {
+          return { status: 'mismatch' };
+        }
+        await this.copy(keys, etag, versionId, budget);
       }
       throw new ImportSourceUnavailable();
     } catch (error) {

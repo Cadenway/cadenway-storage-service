@@ -3,17 +3,18 @@ import { and, eq, sql } from 'drizzle-orm';
 
 import type { ImportSourceCleanupLease } from '../../../../../application/models/source/import-source-cleanup-lease.model.js';
 import type { ImportSourceCleanup } from '../../../../../application/ports/outbound/persistence/source/import-source-cleanup.port.js';
-import { IMPORT_SOURCE_PROMOTION_SETTLE_MS } from '../../../../../domain/policies/source/import-source-file.policy.js';
+import { IMPORT_SOURCE_PROMOTION_LEASE_MS } from '../../../../../domain/policies/source/import-source-file.policy.js';
 import { importSources } from '../../schemas/source/import-sources.schema.js';
 
-/** A recorded promotion that has surely ended: no copy of it can still land. */
-const promotionSettled = sql`(${importSources.promotionStartedAt} is null or ${importSources.promotionStartedAt} <= statement_timestamp() - make_interval(secs => ${IMPORT_SOURCE_PROMOTION_SETTLE_MS / 1_000}))`;
+/** No promotion, or one whose lease has passed: no copy of it can still land. */
+const promotionSettled = sql`(${importSources.promotionToken} is null or ${importSources.promotionStartedAt} <= statement_timestamp() - make_interval(secs => ${IMPORT_SOURCE_PROMOTION_LEASE_MS / 1_000}))`;
 
 /**
  * Claims and forgets due sources of every organization in system transactions, by their
  * organization and upload id explicitly. The due time is the lease: a claim pushes it ahead, and a
- * source is forgotten only if nothing moved it since. A source whose promotion may still be copying
- * its stored object is neither claimed nor forgotten until that promotion has surely ended.
+ * source is forgotten only if nothing moved it since. A source whose promotion holds a live lease, or
+ * that a promotion claimed since, is neither claimed nor forgotten: an ambiguous promotion blocks it
+ * until its lease has passed, when it has surely ended, and the erasure then covers both keys.
  */
 export class DrizzleImportSourceCleanup implements ImportSourceCleanup {
   // #region Constructor

@@ -24,6 +24,13 @@ interface ImportSourceObject {
 export interface ImportSourceObjects {
   // #region Methods
   /**
+   * Verifies once per process, before any transfer is signed, that the credentials can erase what
+   * a transfer writes: read the bucket's versioning and, on a versioned bucket, list the versions
+   * under the import prefix. A failure is not cached, so a fixed permission is picked up.
+   */
+  verifyErasureAccess(signal?: AbortSignal): Promise<void>;
+
+  /**
    * Signs one multipart transfer to the source's staging key with the declared media type and
    * exactly the declared length. Signing is local: it sends no request to object storage.
    *
@@ -36,7 +43,7 @@ export interface ImportSourceObjects {
 
   /**
    * Checks the staged object's length, media type and first bytes, then copies exactly that
-   * version once to the write-once stored key. A copy already there was made the same way and
+   * version once to the write-once stored key, within one minute of object storage work. A copy already there was made the same way and
    * wins. A rejected staged object publishes nothing, so a corrected transfer can still pass.
    */
   promote(input: ImportSourceObject, signal: AbortSignal): Promise<ImportSourcePromotion>;

@@ -71,9 +71,9 @@ function fakeStore(fenced = false) {
       if (row !== undefined) row.source = source;
       return Promise.resolve();
     },
-    beginPromotion: unused,
+    claimPromotion: unused,
     completePromotion: unused,
-    abandonPromotion: unused,
+    releasePromotion: unused,
     fenceOrganization: unused,
     promotionInFlight: unused,
     forgetOrganizationSources: unused,
@@ -91,13 +91,14 @@ function setUp(signed = capability(), fenced = false) {
   };
   const sign = vi.fn<ImportSourceObjects['sign']>().mockResolvedValue(signed);
   const objects: ImportSourceObjects = {
+    verifyErasureAccess: () => Promise.resolve(),
     sign,
     promote: unused,
     open: unused,
     erase: unused,
     eraseOrganization: unused,
   };
-  const clock = { now: vi.fn(() => now) };
+  const clock = { now: vi.fn(() => now), sleep: vi.fn(() => Promise.resolve()) };
   return { useCase: new SignImportSourceTransfer(work, objects, clock), sign, rows, clock, store };
 }
 

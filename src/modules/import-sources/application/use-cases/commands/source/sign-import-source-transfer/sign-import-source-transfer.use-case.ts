@@ -37,6 +37,8 @@ export class SignImportSourceTransfer {
     input: SignImportSourceTransferInput,
   ): Promise<SignImportSourceTransferOutput> {
     input.signal?.throwIfAborted();
+    // Imports stay off until the credentials can erase every file a transfer may write.
+    await this.objects.verifyErasureAccess(input.signal);
     return this.work.run(input.organizationId, async (store) => {
       const existing = await store.lock(input.uploadId);
       if (existing !== null) return this.replay(store, existing, input);

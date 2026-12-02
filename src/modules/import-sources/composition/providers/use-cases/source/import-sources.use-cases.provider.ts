@@ -10,11 +10,13 @@ import type { ImportSourceUnitOfWork } from '../../../../application/ports/outbo
 import { CleanImportSources } from '../../../../application/use-cases/commands/source/clean-import-sources/clean-import-sources.use-case.js';
 import { EraseOrganizationImportSources } from '../../../../application/use-cases/commands/source/erase-organization-import-sources/erase-organization-import-sources.use-case.js';
 import { FenceOrganizationImportSources } from '../../../../application/use-cases/commands/source/fence-organization-import-sources/fence-organization-import-sources.use-case.js';
+import { EraseFencedOrganizations } from '../../../../application/use-cases/commands/source/erase-fenced-organizations/erase-fenced-organizations.use-case.js';
 import { DeleteImportSource } from '../../../../application/use-cases/commands/source/delete-import-source/delete-import-source.use-case.js';
 import { SignImportSourceTransfer } from '../../../../application/use-cases/commands/source/sign-import-source-transfer/sign-import-source-transfer.use-case.js';
 import { ReadImportSource } from '../../../../application/use-cases/queries/source/read-import-source/read-import-source.use-case.js';
 import { AesImportSourceReceiptCipher } from '../../../../infrastructure/adapters/crypto/aes-import-source-receipt-cipher.adapter.js';
 import { SystemImportSourceClock } from '../../../../infrastructure/adapters/runtime/system-import-source-clock.adapter.js';
+import { DrizzleImportSourceFenceQueue } from '../../../../infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-fence-queue.repository.js';
 import { DrizzleImportSourceCleanup } from '../../../../infrastructure/persistence/drizzle/repositories/source/drizzle-import-source-cleanup.repository.js';
 import { DrizzleImportSourceUnitOfWork } from '../../../../infrastructure/persistence/drizzle/transactions/source/drizzle-import-source.unit-of-work.js';
 import { CleanImportSourcesHandler } from '../../../../presentation/jobs/handlers/source/clean-import-sources.handler.js';
@@ -75,18 +77,27 @@ export const importSourceProviders: readonly Provider[] = [
 /** Schedules the cleanup whenever object storage is configured. */
 export const cleanImportSourcesHandlerProvider: FactoryProvider<CleanImportSourcesHandler> = {
   provide: CleanImportSourcesHandler,
-  inject: [JobWorkerRegistry, JobScheduler, SystemTransactionRunner, IMPORT_SOURCE_OBJECTS, CONFIG],
+  inject: [
+    JobWorkerRegistry,
+    JobScheduler,
+    SystemTransactionRunner,
+    IMPORT_SOURCE_OBJECTS,
+    EraseOrganizationImportSources,
+    CONFIG,
+  ],
   useFactory: (
     workers: JobWorkerRegistry,
     scheduler: JobScheduler,
     system: SystemTransactionRunner,
     objects: ImportSourceObjects,
+    eraseOrganization: EraseOrganizationImportSources,
     { objectStorage }: Readonly<AppConfig>,
   ): CleanImportSourcesHandler =>
     new CleanImportSourcesHandler(
       workers,
       scheduler,
       new CleanImportSources(new DrizzleImportSourceCleanup(system), objects),
+      new EraseFencedOrganizations(new DrizzleImportSourceFenceQueue(system), eraseOrganization),
       CLEAN_IMPORT_SOURCES_QUEUE,
       objectStorage !== undefined,
     ),

@@ -1,7 +1,9 @@
+import { runWithOrganizationContext } from '@cadenway/nest-common';
 import type { Job, JobScheduler, JobWorkerRegistry } from '@cadenway/nest-jobs/runtime';
 import { Logger, type OnApplicationBootstrap } from '@nestjs/common';
 
 import type { CleanImportSources } from '../../../../application/use-cases/commands/source/clean-import-sources/clean-import-sources.use-case.js';
+import type { EraseFencedOrganizations } from '../../../../application/use-cases/commands/source/erase-fenced-organizations/erase-fenced-organizations.use-case.js';
 
 /** Key of the persisted schedule. */
 const SCHEDULE_KEY = 'minutely';
@@ -9,10 +11,19 @@ const SCHEDULE_KEY = 'minutely';
 /** Budget of one run, well inside the 900 s expiry of its queue. */
 const RUN_BUDGET_MS = 600_000;
 
+/** Binds tenant work to an organization read from Storage's own database. */
+function inFencedOrganization<T>(organizationId: string, work: () => Promise<T>): Promise<T> {
+  return runWithOrganizationContext(
+    { organizationId, actor: { type: 'system', id: null }, role: null, scopes: [] },
+    work,
+  );
+}
+
 /**
- * Erases due import sources every minute in UTC whenever object storage is configured, whatever
- * `STORAGE_IMPORTS_ENABLED` says, so that files uploaded before the switch went off are still
- * erased on time. Without object storage the persisted schedule is removed.
+ * Erases due import sources, then the import objects of organizations deleted for good, every
+ * minute in UTC whenever object storage is configured, whatever `STORAGE_IMPORTS_ENABLED` says, so
+ * that files uploaded before the switch went off are still erased on time. Without object storage
+ * the persisted schedule is removed.
  */
 export class CleanImportSourcesHandler implements OnApplicationBootstrap {
   // #region Properties
@@ -21,11 +32,12 @@ export class CleanImportSourcesHandler implements OnApplicationBootstrap {
   // #endregion
 
   // #region Constructor
-  /** Binds the system job to the cleanup. */
+  /** Binds the system job to both cleanups. */
   public constructor(
     private readonly workers: JobWorkerRegistry,
     private readonly scheduler: JobScheduler,
     private readonly clean: Pick<CleanImportSources, 'execute'>,
+    private readonly eraseFenced: Pick<EraseFencedOrganizations, 'execute'>,
     private readonly queue: string,
     private readonly enabled: boolean,
   ) {}
@@ -47,12 +59,21 @@ export class CleanImportSourcesHandler implements OnApplicationBootstrap {
     if (job.organizationId !== null) {
       throw new Error('The cleanup of import sources requires a system job.');
     }
-    const counts = await this.clean.execute({
-      signal: AbortSignal.any([job.signal, AbortSignal.timeout(RUN_BUDGET_MS)]),
+    const signal = AbortSignal.any([job.signal, AbortSignal.timeout(RUN_BUDGET_MS)]);
+    const sources = await this.clean.execute({ signal });
+    const organizations = await this.eraseFenced.execute({
+      signal,
+      inOrganization: inFencedOrganization,
     });
-    if (counts.failures > 0) {
+    const counts = {
+      erased: sources.erased,
+      failures: sources.failures,
+      organizationsErased: organizations.erased,
+      organizationFailures: organizations.failures,
+    };
+    if (counts.failures > 0 || counts.organizationFailures > 0) {
       this.logger.warn(counts, 'Cleanup of import sources incomplete');
-    } else if (counts.erased > 0) {
+    } else if (counts.erased > 0 || counts.organizationsErased > 0) {
       this.logger.log(counts, 'Import sources erased');
     }
   }

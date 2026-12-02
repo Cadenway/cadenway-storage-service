@@ -58,9 +58,9 @@ function setUp(source: ImportSource | null, signedConcurrently: ImportSource | n
       row = deleted;
       return Promise.resolve();
     },
-    beginPromotion: unused,
+    claimPromotion: unused,
     completePromotion: unused,
-    abandonPromotion: unused,
+    releasePromotion: unused,
     fenceOrganization: unused,
     promotionInFlight: unused,
     forgetOrganizationSources: unused,
@@ -77,13 +77,17 @@ function setUp(source: ImportSource | null, signedConcurrently: ImportSource | n
     return Promise.resolve();
   });
   const objects: ImportSourceObjects = {
+    verifyErasureAccess: () => Promise.resolve(),
     sign: unused,
     promote: unused,
     open: unused,
     erase,
     eraseOrganization: unused,
   };
-  const useCase = new DeleteImportSource(work, objects, { now: () => deletedAt });
+  const useCase = new DeleteImportSource(work, objects, {
+    now: () => deletedAt,
+    sleep: () => Promise.resolve(),
+  });
   return { useCase, saved, tombstones, erase, events };
 }
 

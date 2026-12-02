@@ -1,5 +1,5 @@
 {
-  "id": "b204cd19-a4e8-40a1-b84f-cd6a2dc3062a",
+  "id": "a430442b-e70b-4863-8b07-abc6e8276250",
   "prevId": "f69262c9-99ee-4868-9843-4a9f8d8f7516",
   "version": "7",
   "dialect": "postgresql",
@@ -1364,9 +1364,50 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "erase_after": {
+          "name": "erase_after",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "erased_at": {
+          "name": "erased_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "leased_until": {
+          "name": "leased_until",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "import_source_organization_fences_due_idx": {
+          "name": "import_source_organization_fences_due_idx",
+          "columns": [
+            {
+              "expression": "coalesce(\"leased_until\", \"erase_after\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"import_source_organization_fences\".\"erased_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {
         "import_source_organization_fences_pkey": {
@@ -1477,6 +1518,12 @@
         "stored_etag": {
           "name": "stored_etag",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "promotion_token": {
+          "name": "promotion_token",
+          "type": "uuid",
           "primaryKey": false,
           "notNull": false
         },
@@ -1597,6 +1644,10 @@
         "import_sources_sealed_check": {
           "name": "import_sources_sealed_check",
           "value": "octet_length(\"import_sources\".\"nonce\") = 12 and octet_length(\"import_sources\".\"auth_tag\") = 16"
+        },
+        "import_sources_promotion_check": {
+          "name": "import_sources_promotion_check",
+          "value": "(\"import_sources\".\"promotion_token\" is null) = (\"import_sources\".\"promotion_started_at\" is null)"
         },
         "import_sources_stored_check": {
           "name": "import_sources_stored_check",

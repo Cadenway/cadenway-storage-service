@@ -160,7 +160,9 @@ const optionalProjectionCursorSecret = z
  *   organization-service must trust for the issuer `storage-service`) are required.
  * - `STORAGE_IMPORTS_ENABLED`: serves the import-source routes (signed transfer for the gateway, read
  *   and deletion for task-service). Defaults to false, when they answer `503 storage.unavailable`;
- *   when true, the merged trust map must include the `task-service` issuer.
+ *   when true, object storage must be configured and the merged trust map must include the
+ *   `task-service` issuer, and the first signing verifies the erasure permissions (see
+ *   `.env.example`).
  *   The cleanup of import sources runs whenever object storage is configured.
  *
  * - `S3_*`: internal and browser-facing endpoints, bucket, region and credentials are required
@@ -318,6 +320,14 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
         return z.NEVER;
       }
 
+      if (config.STORAGE_IMPORTS_ENABLED && config.objectStorage === undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['STORAGE_IMPORTS_ENABLED'],
+          message: 'Configure the object storage group with the import sources.',
+        });
+        return z.NEVER;
+      }
       if (config.STORAGE_IMPORTS_ENABLED && !Object.hasOwn(trustedIssuers, 'task-service')) {
         context.addIssue({
           code: 'custom',

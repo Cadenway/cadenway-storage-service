@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import type { ImportSourceClock } from '../../../application/ports/outbound/runtime/source/import-source-clock.port.js';
 
 /**
@@ -9,6 +11,11 @@ export class SystemImportSourceClock implements ImportSourceClock {
   /** Returns the current instant. */
   public now(): Date {
     return new Date();
+  }
+
+  /** Waits on a timer that the signal cancels. */
+  public async sleep(ms: number, signal: AbortSignal): Promise<void> {
+    await delay(ms, undefined, { signal });
   }
   // #endregion
 }
