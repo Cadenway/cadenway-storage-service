@@ -152,26 +152,26 @@ export class DrizzleAttachmentOrganizationErasure implements AttachmentOrganizat
   }
 
   /**
-   * Deletes a bounded page of the first table of the organization that still has rows, then of the
-   * attachment facts of the outbox the relay will never send again (`sent` or `failed`); a
-   * `pending` or `leased` fact stays for the relay, which purges it once sent.
+   * Deletes a bounded page of the attachment facts of the outbox the relay will never send again
+   * (`sent`, then `failed`), then of the first table of the organization that still has rows. A
+   * `pending` or `leased` fact stays for the relay. Each status is read on its own, so the `sent`
+   * statement can use the kit's partial index of sent rows, which the relay purges after seven
+   * days; the kit table takes no index of this service (Platform's MODULE.md).
    */
   public deleteRecords(organizationId: string, limit: number): Promise<number> {
     const id = organizationId.toLowerCase();
     return this.tenant.run(async (scope) => {
       this.requireTenant(scope, id);
-      const facts = sql.join(
-        ATTACHMENT_FACTS.map((name) => sql`${name}`),
-        sql`, `,
-      );
-      const relayed = await scope.db.execute(sql`
-        delete from outbox_events where ctid = any(array(
-          select ctid from outbox_events
-          where organization_id = ${id}::uuid and status in ('sent', 'failed')
-            and event_name in (${facts})
-          limit ${limit}
-        ))`);
-      if ((relayed.rowCount ?? 0) > 0) return relayed.rowCount ?? 0;
+      for (const status of ['sent', 'failed'] as const) {
+        const relayed = await scope.db.execute(sql`
+          delete from outbox_events where ctid = any(array(
+            select ctid from outbox_events
+            where status = ${status} and organization_id = ${id}::uuid
+              and event_name in (${this.facts()})
+            limit ${limit}
+          ))`);
+        if ((relayed.rowCount ?? 0) > 0) return relayed.rowCount ?? 0;
+      }
       for (const table of ERASED_TABLES) {
         const result = await scope.db.execute(sql`
           delete from ${table} where ctid = any(array(
@@ -182,6 +182,24 @@ export class DrizzleAttachmentOrganizationErasure implements AttachmentOrganizat
       }
       return 0;
     });
+  }
+
+  /** Whether a `pending` or `leased` attachment fact of the organization still awaits the relay. */
+  public hasUnsentFacts(organizationId: string): Promise<boolean> {
+    const id = organizationId.toLowerCase();
+    return this.tenant.run(
+      async (scope) => {
+        this.requireTenant(scope, id);
+        const result = await scope.db.execute<{ waiting: boolean }>(sql`
+          select exists (
+            select from outbox_events
+            where status in ('pending', 'leased') and organization_id = ${id}::uuid
+              and event_name in (${this.facts()})
+          ) as waiting`);
+        return result.rows[0]?.waiting === true;
+      },
+      { readOnly: true },
+    );
   }
 
   /** Removes the organization from the retries kept by the entitlement reconciliation. */
@@ -200,6 +218,13 @@ export class DrizzleAttachmentOrganizationErasure implements AttachmentOrganizat
           where lower(retry->>'organizationId') = ${id}
         )`);
     });
+  }
+
+  private facts() {
+    return sql.join(
+      ATTACHMENT_FACTS.map((name) => sql`${name}`),
+      sql`, `,
+    );
   }
 
   private identityList(reservations: readonly IntakeAttachmentIdentity[]) {

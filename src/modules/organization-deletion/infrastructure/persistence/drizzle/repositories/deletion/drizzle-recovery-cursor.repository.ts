@@ -2,12 +2,27 @@ import type { SystemTransactionRunner } from '@cadenway/nest-common/database';
 import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 
+import { z } from 'zod';
+
 import type { RecoveryLease } from '../../../../../application/models/deletion/recovery-lease.model.js';
+import type { RecoveryRetry } from '../../../../../application/models/deletion/recovery-retry.model.js';
 import type { RecoveryCursor } from '../../../../../application/ports/outbound/persistence/deletion/recovery-cursor.port.js';
 import { organizationDeletionCursors } from '../../schemas/deletion/organization-deletions.schema.js';
 
 /** Lease of the recovery cursor; each saved page extends it. */
 const LEASE = sql.raw(`interval '5 minutes'`);
+
+/** The kept tombstones as stored, refusing a shape this service never writes. */
+const storedRetry = z.object({ organizationId: z.uuid(), deletedAt: z.iso.datetime() });
+
+/** Reads the stored tombstones to try again. */
+function storedRetries(value: unknown): readonly RecoveryRetry[] {
+  return z
+    .array(storedRetry)
+    .max(100)
+    .parse(value)
+    .map(({ organizationId, deletedAt }) => ({ organizationId, deletedAt: new Date(deletedAt) }));
+}
 
 /**
  * The single recovery cursor in system transactions: a run claims it with
@@ -39,6 +54,7 @@ export class DrizzleRecoveryCursor implements RecoveryCursor {
           cursor: table.cursor,
           fullScanStartedAt: table.fullScanStartedAt,
           lastFullScanAt: table.lastFullScanAt,
+          retries: table.retries,
         });
       return row?.id
         ? {
@@ -46,14 +62,25 @@ export class DrizzleRecoveryCursor implements RecoveryCursor {
             cursor: row.cursor,
             fullScanStartedAt: row.fullScanStartedAt,
             lastFullScanAt: row.lastFullScanAt,
+            retries: storedRetries(row.retries),
           }
         : null;
     });
   }
 
-  /** Saves the position while the lease is live. */
-  public save(leaseId: string, cursor: string | null): Promise<boolean> {
-    return this.write(leaseId, { cursor });
+  /** Saves the position and the tombstones to try again while the lease is live. */
+  public save(
+    leaseId: string,
+    cursor: string | null,
+    retries: readonly RecoveryRetry[],
+  ): Promise<boolean> {
+    return this.write(leaseId, {
+      cursor,
+      retries: retries.map(({ organizationId, deletedAt }) => ({
+        organizationId,
+        deletedAt: deletedAt.toISOString(),
+      })),
+    });
   }
 
   /** Moves back to the first page and records the start of the full scan. */

@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   eraseS3KeyPermanently,
   eraseS3PrefixPage,
-  S3BucketVersioning,
+  readS3BucketVersioning,
 } from './s3-object-versions.js';
 
 const signal = new AbortController().signal;
@@ -24,44 +24,43 @@ function client(answer: (command: unknown) => unknown) {
   return { send, storage: { send } as unknown as S3Client };
 }
 
-describe('S3BucketVersioning', () => {
-  it('reads an enabled or suspended versioning as versioned and caches the state', async () => {
+describe('readS3BucketVersioning', () => {
+  it('reads an enabled or suspended versioning as versioned, afresh at every erasure', async () => {
     for (const [status, versioned] of [
       ['Enabled', true],
       ['Suspended', true],
       [undefined, false],
     ] as const) {
       const { send, storage } = client(() => ({ Status: status }));
-      const versioning = new S3BucketVersioning(storage, 'attachments');
 
-      await expect(versioning.versioned(signal)).resolves.toBe(versioned);
-      await expect(versioning.versioned(signal)).resolves.toBe(versioned);
-      expect(send).toHaveBeenCalledTimes(1);
+      await expect(readS3BucketVersioning(storage, 'attachments', signal)).resolves.toBe(versioned);
+      await expect(readS3BucketVersioning(storage, 'attachments', signal)).resolves.toBe(versioned);
+      expect(send).toHaveBeenCalledTimes(2);
       expect(send.mock.calls[0]?.[0]).toBeInstanceOf(GetBucketVersioningCommand);
     }
   });
 
   it('fails closed when the versioning state cannot be read', async () => {
-    const denied = new S3BucketVersioning(
-      {
-        send: () =>
-          Promise.reject(
-            new S3ServiceException({
-              name: 'AccessDenied',
-              $fault: 'client',
-              $metadata: { httpStatusCode: 403 },
-            }),
-          ),
-      } as unknown as S3Client,
-      'attachments',
-    );
-    const unknown = new S3BucketVersioning(client(() => ({ Status: 'Paused' })).storage, 'b');
+    const denied = {
+      send: () =>
+        Promise.reject(
+          new S3ServiceException({
+            name: 'AccessDenied',
+            $fault: 'client',
+            $metadata: { httpStatusCode: 403 },
+          }),
+        ),
+    } as unknown as S3Client;
+    const unknown = client(() => ({ Status: 'Paused' })).storage;
 
-    await expect(denied.versioned(signal)).rejects.toBeInstanceOf(S3ServiceException);
-    await expect(unknown.versioned(signal)).rejects.toThrow('versioning');
+    await expect(readS3BucketVersioning(denied, 'attachments', signal)).rejects.toBeInstanceOf(
+      S3ServiceException,
+    );
+    await expect(readS3BucketVersioning(unknown, 'attachments', signal)).rejects.toThrow(
+      'versioning',
+    );
   });
 });
-
 describe('eraseS3PrefixPage', () => {
   it('deletes every listed version and delete marker of a versioned bucket', async () => {
     const { send, storage } = client((command) =>

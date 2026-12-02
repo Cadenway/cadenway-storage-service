@@ -1,5 +1,5 @@
 {
-  "id": "5dcb70be-d385-49ff-b005-e819920b4b0b",
+  "id": "f69262c9-99ee-4868-9843-4a9f8d8f7516",
   "prevId": "ba91d020-4b80-4de4-abe9-7bb8ff149e5f",
   "version": "7",
   "dialect": "postgresql",
@@ -1376,6 +1376,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "retries": {
+          "name": "retries",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
         "lease_id": {
           "name": "lease_id",
           "type": "uuid",
@@ -1409,6 +1416,10 @@
         "organization_deletion_cursors_scope_check": {
           "name": "organization_deletion_cursors_scope_check",
           "value": "\"organization_deletion_cursors\".\"scope\" = 'recovery'"
+        },
+        "organization_deletion_cursors_retries_check": {
+          "name": "organization_deletion_cursors_retries_check",
+          "value": "jsonb_typeof(\"organization_deletion_cursors\".\"retries\") = 'array' and jsonb_array_length(\"organization_deletion_cursors\".\"retries\") <= 100"
         },
         "organization_deletion_cursors_cursor_check": {
           "name": "organization_deletion_cursors_cursor_check",
@@ -1485,9 +1496,9 @@
           "name": "organization_deletions_due_idx",
           "columns": [
             {
-              "expression": "erase_after",
-              "isExpression": false,
+              "expression": "coalesce(\"leased_until\", \"erase_after\")",
               "asc": true,
+              "isExpression": true,
               "nulls": "last"
             },
             {

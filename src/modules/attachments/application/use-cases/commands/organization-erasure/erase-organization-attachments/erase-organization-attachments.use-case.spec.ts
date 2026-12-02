@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { AttachmentFactsUnsent } from '../../../../models/organization-erasure/attachment-facts-unsent.model.js';
 import type { AttachmentOrganizationObjectEraser } from '../../../../ports/outbound/object-storage/organization-erasure/attachment-organization-object-eraser.port.js';
 import type { AttachmentOrganizationErasure } from '../../../../ports/outbound/persistence/organization-erasure/attachment-organization-erasure.port.js';
 import { EraseOrganizationAttachments } from './erase-organization-attachments.use-case.js';
@@ -23,6 +24,7 @@ function fixture(fenced = true) {
     }),
     deleteRecords: vi.fn<AttachmentOrganizationErasure['deleteRecords']>(),
     forgetEntitlementRetry: vi.fn(() => Promise.resolve()),
+    hasUnsentFacts: vi.fn(() => Promise.resolve(false)),
   };
   const objects = {
     eraseOrganizationObjects:
@@ -102,5 +104,19 @@ describe('EraseOrganizationAttachments', () => {
       erase.execute({ organizationId: atelierNord, phase: 'records', signal }),
     ).resolves.toEqual({ done: true });
     expect(store.forgetEntitlementRetry).toHaveBeenCalledWith(atelierNord);
+  });
+
+  it('does not complete while a fact of the organization still awaits the relay', async () => {
+    const { store, erase } = fixture();
+    store.deleteRecords.mockResolvedValue(0);
+    store.hasUnsentFacts.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    await expect(
+      erase.execute({ organizationId: atelierNord, phase: 'records', signal }),
+    ).rejects.toBeInstanceOf(AttachmentFactsUnsent);
+    expect(store.forgetEntitlementRetry).not.toHaveBeenCalled();
+    await expect(
+      erase.execute({ organizationId: atelierNord, phase: 'records', signal }),
+    ).resolves.toEqual({ done: true });
   });
 });

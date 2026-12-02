@@ -891,12 +891,9 @@ describe('versioned SeaweedFS object erasure', () => {
       );
       await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: suspendedKey, Body: PNG }));
       expect((await listVersions(suspendedKey)).Versions).toHaveLength(2);
-      const suspended = new S3AttachmentObjectStore(BUCKET, configuration, endpoint, false);
-      cleanup.push(() => {
-        suspended.onModuleDestroy();
-      });
+      // The same store reads the new state: nothing it read before is reused.
       while (
-        !(await suspended.eraseOrganizationObjects(
+        !(await permanent.eraseOrganizationObjects(
           '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b77',
           AbortSignal.timeout(10_000),
         ))

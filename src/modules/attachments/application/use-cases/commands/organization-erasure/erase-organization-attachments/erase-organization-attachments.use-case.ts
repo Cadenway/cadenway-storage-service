@@ -1,3 +1,4 @@
+import { AttachmentFactsUnsent } from '../../../../models/organization-erasure/attachment-facts-unsent.model.js';
 import type { AttachmentOrganizationObjectEraser } from '../../../../ports/outbound/object-storage/organization-erasure/attachment-organization-object-eraser.port.js';
 import type { AttachmentOrganizationErasure } from '../../../../ports/outbound/persistence/organization-erasure/attachment-organization-erasure.port.js';
 import type { EraseOrganizationAttachmentsInput } from './erase-organization-attachments.input.js';
@@ -57,6 +58,8 @@ export class EraseOrganizationAttachments {
         if ((await this.store.deleteRecords(organizationId, RECORD_BATCH)) > 0) {
           return { done: false };
         }
+        // No payload of the organization survives the erasure: it waits for the relay.
+        if (await this.store.hasUnsentFacts(organizationId)) throw new AttachmentFactsUnsent();
         await this.store.forgetEntitlementRetry(organizationId);
         return { done: true };
       }

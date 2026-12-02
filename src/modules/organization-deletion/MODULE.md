@@ -82,8 +82,8 @@ changes nothing and stops that organization. A worker that stops leaves the orga
 next one once its lease ends, which resumes the saved phase. A failed step gives the organization
 back after a one-minute backoff and the run goes on with the next one. Organizations take turns: a
 turn ends after 20 steps or 60 seconds (the step in progress completes), and the organization goes
-back behind every other due one (claims order by the end of the last turn, or by `erase_after`
-before the first), so a large organization never takes every slot; a run takes at most 20 turns.
+back behind every other due one (claims order by `coalesce(leased_until, erase_after)`, the end of
+the last turn or the delay before the first, on the partial index of the same expression), so a large organization never takes every slot; a run takes at most 20 turns.
 Each step of Attachments and Profile Media saves its own progress per object or reservation and
 stays well inside the lease. `erased_at` marks the erasure complete. The erasure reads only
 `organization_deletions`: a recorded deletion is erased, and an interrupted erasure resumed, whether
@@ -95,8 +95,11 @@ its `organization.deleted.v1` would be in the tenant context of its organization
 cursor after each page. The page that answers `nextCursor: null` is read again by the next run, so a
 deletion committed later is found; a `400` on a saved cursor starts the scan over. Besides, once a
 day (`last_full_scan_at` older than 24 hours) the recovery reads the export again from the first
-page, over as many runs as it takes (`full_scan_started_at` marks the scan in progress), so a
-tombstone the cursor passed while it could not be applied is applied after all. Organization calls
+page, over as many runs as it takes (`full_scan_started_at` marks the scan in progress). A
+tombstone whose application fails never holds the others back: it is kept with the cursor in
+`retries` (at most 100, once per organization), tried again at the start of each run, and the page
+goes on; the cursor moves past a page only once each of its tombstones is applied or kept, and when
+the list is full the run stops before the failed tombstone, whose page the next run reads again. Organization calls
 run outside any transaction.
 
 ## Decisions

@@ -1,3 +1,5 @@
+import type { RecoveryRetry } from './recovery-retry.model.js';
+
 /** The recovery cursor leased by one worker. */
 export interface RecoveryLease {
   // #region Properties
@@ -12,5 +14,8 @@ export interface RecoveryLease {
 
   /** When the last completed full scan started, `null` before the first one. */
   readonly lastFullScanAt: Date | null;
+
+  /** Tombstones whose application failed, tried again first; at most 100. */
+  readonly retries: readonly RecoveryRetry[];
   // #endregion
 }

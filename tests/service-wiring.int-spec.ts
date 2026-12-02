@@ -3246,6 +3246,18 @@ describe('storage-service wiring', () => {
         }),
       ),
     ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
+    // Reads are fenced too, and answered as an unknown attachment.
+    const reader = service().get(DrizzleAttachmentReader);
+    await expect(
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        reader.listLargest({ organizationId, cursor: null, limit: 10 }),
+      ),
+    ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
+    await expect(
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        reader.findReady(organizationId, 'CAD-482', randomUUID()),
+      ),
+    ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
   }, 60_000);
 
   it('erases a deleted organization in resumable steps and keeps the other organizations', async () => {
@@ -3482,19 +3494,30 @@ describe('storage-service wiring', () => {
 
     // Another worker resumes the saved phase once the backoff ends.
     await due(sql`leased_until = null`);
-    await expect(run()).resolves.toMatchObject({ erased: 1, failures: 0 });
+    // Everything is erased but a fact the relay has not sent yet: the erasure waits for it.
+    await expect(run()).resolves.toMatchObject({ erased: 0, failures: 1 });
     expect(erased).toEqual([`prefix:${deletedId}`, `intake/${attachmentId}`, `logo:${uploadId}`]);
-    expect(await progress()).toEqual([{ phase: 'done', erased: true, waiting: null }]);
+    expect(await progress()).toEqual([
+      { phase: 'attachment-records', erased: false, waiting: true },
+    ]);
     expect(await counts(deletedId)).toEqual(
       Object.fromEntries(erasedTables.map((table) => [table, 0])),
     );
+    const facts = () =>
+      outbox('select id::text as id from outbox_events where organization_id = $1 order by id', [
+        deletedId,
+      ]);
+    expect((await facts()).rows).toEqual([{ id: pendingFact }]);
+
+    // Once the relay has sent it, the erasure deletes it and completes: no payload survives.
+    await outbox(`update outbox_events set status = 'sent', sent_at = now() where id = $1`, [
+      pendingFact,
+    ]);
+    await due(sql`leased_until = null`);
+    await expect(run()).resolves.toMatchObject({ erased: 1, failures: 0 });
+    expect(await progress()).toEqual([{ phase: 'done', erased: true, waiting: null }]);
+    expect((await facts()).rows).toEqual([]);
     expect(await counts(keptId)).toEqual(seeded);
-    const facts = await outbox(
-      'select id::text as id from outbox_events where organization_id = $1 order by id',
-      [deletedId],
-    );
-    expect(facts.rows).toEqual([{ id: pendingFact }]);
-    await outbox('delete from outbox_events where id = $1', [pendingFact]);
     const fences = await runWithOrganizationContext(memberOf(deletedId), () =>
       tenant.run(async (tx) => ({
         attachments: (
@@ -3584,7 +3607,7 @@ describe('storage-service wiring', () => {
     organizationRequests.length = 0;
     deletedOrganizationPages.set('start', { items: [tombstone(first)], nextCursor: 'page-2' });
     deletedOrganizationPages.set('page-2', { items: [tombstone(second)], nextCursor: null });
-    await expect(run()).resolves.toEqual({ pages: 2, recovered: 2, contended: false });
+    await expect(run()).resolves.toEqual({ pages: 2, recovered: 2, failed: 0, contended: false });
     expect(await recorded()).toEqual([first, second].sort().map(fenced));
     expect(requested()).toEqual([
       '/internal/v1/deleted-organizations?limit=100',
@@ -3600,7 +3623,7 @@ describe('storage-service wiring', () => {
       items: [tombstone(second), tombstone(third)],
       nextCursor: null,
     });
-    await expect(run()).resolves.toEqual({ pages: 1, recovered: 1, contended: false });
+    await expect(run()).resolves.toEqual({ pages: 1, recovered: 1, failed: 0, contended: false });
     expect(requested()).toEqual(['/internal/v1/deleted-organizations?limit=100&cursor=page-2']);
     expect(await recorded()).toEqual([first, second, third].sort().map(fenced));
 
@@ -3608,7 +3631,7 @@ describe('storage-service wiring', () => {
     organizationRequests.length = 0;
     deletedOrganizationPages.clear();
     deletedOrganizationPages.set('start', { items: [], nextCursor: null });
-    await expect(run()).resolves.toEqual({ pages: 1, recovered: 0, contended: false });
+    await expect(run()).resolves.toEqual({ pages: 1, recovered: 0, failed: 0, contended: false });
     expect(requested()).toEqual([
       '/internal/v1/deleted-organizations?limit=100&cursor=page-2',
       '/internal/v1/deleted-organizations?limit=100',

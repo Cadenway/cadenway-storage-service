@@ -7,6 +7,9 @@ export interface RecoverDeletedOrganizationsOutput {
   /** Deletions this run recorded, missed by the event consumer. */
   readonly recovered: number;
 
+  /** Tombstones whose application failed in this run, kept to be tried again. */
+  readonly failed: number;
+
   /** Whether another worker held the cursor, so this run did nothing. */
   readonly contended: boolean;
   // #endregion

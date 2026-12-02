@@ -20,8 +20,8 @@ import {
   eraseS3ObjectVersions,
   hasS3ObjectHistory,
   immutableS3VersionId,
+  readS3BucketVersioning,
   restoreProofKey,
-  S3BucketVersioning,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { ProfileMediaCapability } from '../../../application/models/media/profile-media-capability.model.js';
@@ -216,9 +216,6 @@ export class S3ProfileMediaObjects
 
   /** Browser endpoint used only for staged multipart policies. */
   private readonly browser: S3Client;
-
-  /** Versioning state of the bucket, which decides how a permanent erasure removes history. */
-  private readonly versioning: S3BucketVersioning;
   // #endregion
 
   // #region Constructor
@@ -241,7 +238,6 @@ export class S3ProfileMediaObjects
     };
     this.storage = new S3Client(options);
     this.browser = new S3Client({ ...options, endpoint: publicEndpoint });
-    this.versioning = new S3BucketVersioning(this.storage, bucket);
   }
   // #endregion
 
@@ -477,7 +473,7 @@ export class S3ProfileMediaObjects
     const budget = deadline(signal);
     try {
       await privateRequest(async () => {
-        const versioned = await this.versioning.versioned(budget);
+        const versioned = await readS3BucketVersioning(this.storage, this.bucket, budget);
         for (const erased of [key, restoreProofKey(key)]) {
           await eraseS3KeyPermanently(this.storage, this.bucket, erased, versioned, budget);
         }

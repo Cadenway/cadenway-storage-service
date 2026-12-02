@@ -4,6 +4,7 @@ import {
   bigint,
   check,
   index,
+  jsonb,
   pgPolicy,
   pgTable,
   primaryKey,
@@ -36,8 +37,9 @@ export const organizationDeletions = pgTable(
   },
   (table) => [
     primaryKey({ name: 'organization_deletions_pkey', columns: [table.organizationId] }),
+    // The claim order of the erasure: the end of the last turn, or the delay before the first one.
     index('organization_deletions_due_idx')
-      .on(table.eraseAfter, table.organizationId)
+      .on(sql`coalesce(${table.leasedUntil}, ${table.eraseAfter})`, table.organizationId)
       .where(sql`${table.status} = 'deleted' and ${table.erasedAt} is null`),
     check(
       'organization_deletions_status_check',
@@ -65,8 +67,9 @@ export const organizationDeletions = pgTable(
 
 /**
  * Position of the recovery of missed deletions in organization-service's export of the deleted
- * organizations, one row, the full scan in progress and the last completed one, and the exclusive
- * lease of the worker running it. Read and written in
+ * organizations, one row, the full scan in progress and the last completed one, the tombstones whose
+ * application failed (`[{ "organizationId", "deletedAt" }]`, at most 100), and the exclusive lease of
+ * the worker running it. Read and written in
  * system transactions only.
  */
 export const organizationDeletionCursors = pgTable(
@@ -76,11 +79,18 @@ export const organizationDeletionCursors = pgTable(
     cursor: text('cursor'),
     fullScanStartedAt: instant('full_scan_started_at'),
     lastFullScanAt: instant('last_full_scan_at'),
+    retries: jsonb('retries')
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     leaseId: uuid('lease_id'),
     leasedUntil: instant('leased_until'),
   },
   (table) => [
     check('organization_deletion_cursors_scope_check', sql`${table.scope} = 'recovery'`),
+    check(
+      'organization_deletion_cursors_retries_check',
+      sql`jsonb_typeof(${table.retries}) = 'array' and jsonb_array_length(${table.retries}) <= 100`,
+    ),
     check(
       'organization_deletion_cursors_cursor_check',
       sql`${table.cursor} is null or length(${table.cursor}) between 1 and 1024`,

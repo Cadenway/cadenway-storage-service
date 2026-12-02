@@ -67,8 +67,8 @@ later `organization.logo-changed.v1` or `organization.logo-upload-abandoned.v1` 
 owner is acknowledged without effect, and transfers and preparations already refuse it.
 `EraseOrganizationLogo` then erases, 10 ledger objects per step, every staging and candidate object
 of the organization's logo uploads, the derivative in use included, with its restore proof,
-whatever its retention: every version and delete marker whenever the bucket's versioning is enabled
-or suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says, the current object otherwise. It deletes
+whatever its retention: every version and delete marker whenever the bucket's versioning, read
+afresh at each object, is enabled or suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says, the current object otherwise. It deletes
 each ledger row as soon as its object is erased, then the receipts and uploads. A versioning state
 that cannot be read, or object storage that is not configured, fails the step. The owner row stays
 as the fence.

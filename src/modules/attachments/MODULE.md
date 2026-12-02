@@ -201,15 +201,16 @@ issuer `storage-service` with its own `system` actor and the organization claim
 Organization deletion calls `FenceOrganizationAttachments` in the tenant transaction that records
 `organization.deleted.v1` (or its recovery) and commits a row of
 `attachment_organization_tombstones`, never removed. From then on every tenant transaction of the
-module (attachment, Intake and cleanup units of work) refuses the organization with
+module (attachment, Intake and cleanup units of work, and the reader of ready attachments) refuses
+the organization with
 `AttachmentOrganizationDeleted` before any statement: routes answer `404 attachment.not-found`, and
 a late `task.purged.v1`, Intake decision or `subscription.changed.v1` is acknowledged without
 effect. The cleanup discoveries and the entitlement reconciliation skip a fenced organization.
 
 `EraseOrganizationAttachments` then erases the organization in bounded, idempotent steps, each
 reading what is left as its progress. A permanent erasure removes every version and delete marker
-whenever the bucket's versioning is `Enabled` or `Suspended` (`GetBucketVersioning`, read again
-every five minutes), whatever `S3_ERASE_TRANSIENT_VERSIONS` says, which governs transient cleanup
+whenever the bucket's versioning is `Enabled` or `Suspended` (`GetBucketVersioning`, read afresh
+at every erasure call, never reused), whatever `S3_ERASE_TRANSIENT_VERSIONS` says, which governs transient cleanup
 only; a bucket that never had versioning loses its current objects. A versioning state that cannot
 be read, or object storage that is not configured, fails the step, which retries after a backoff.
 `objects` erases a page under `org/<organizationId>/` and its restore proofs under
@@ -219,7 +220,11 @@ candidates and claims as soon as its keys are erased; `records` deletes 500 rows
 attachment facts of the outbox the relay will never send again (`sent` or `failed`; a `pending` or
 `leased` one stays for the relay), then of the upload claims, candidates, attachments, task
 tombstones, Intake claims, candidates and reservations, and byte entitlement of the organization,
-then removes it from the retries of the entitlement reconciliation. A step stays well inside the
+then removes it from the retries of the entitlement reconciliation. While a `pending` or
+`leased` fact of the organization remains, the phase does not complete: it fails with
+`AttachmentFactsUnsent` and retries after a backoff, deleting the fact once the relay has sent it
+or given it up, so no payload survives the erasure. The Search and Billing exports, read by their
+system actors, keep their own rules until the rows are erased. A step stays well inside the
 five-minute lease its caller extends between steps. No fact is emitted per erased item. Erasure
 refuses an organization without the fence. The storage principal needs `s3:GetBucketVersioning`.
 

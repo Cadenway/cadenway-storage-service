@@ -11,52 +11,31 @@ import {
 const versionPageSize = 100;
 const erasureBatchLimit = 10;
 
-/** How long a versioning state read from the bucket is reused, in milliseconds. */
-const versioningCacheMs = 5 * 60_000;
-
 /**
- * The versioning state of one bucket, read with `GetBucketVersioning` and cached for five minutes.
- * A bucket whose versioning is `Enabled` or `Suspended` keeps versions and delete markers, which a
- * permanent erasure must remove whatever `S3_ERASE_TRANSIENT_VERSIONS` says; a bucket that never
- * had versioning keeps none. A state that cannot be read (an outage, a missing
- * `s3:GetBucketVersioning` permission) rejects, so a permanent erasure fails closed and retries.
+ * Reads the versioning state of a bucket with `GetBucketVersioning`, afresh at each permanent
+ * erasure: a state read once is never reused, so a bucket whose versioning is enabled later is never
+ * erased as an unversioned one. `Enabled` and `Suspended` both keep versions and delete markers (a
+ * suspended bucket keeps those written before), which a permanent erasure must remove whatever
+ * `S3_ERASE_TRANSIENT_VERSIONS` says; a bucket that never had versioning keeps none. A state that
+ * cannot be read (an outage, a missing `s3:GetBucketVersioning` permission) or is unknown rejects,
+ * so a permanent erasure fails closed and retries.
+ *
+ * @returns Whether the bucket keeps versions.
  */
-export class S3BucketVersioning {
-  // #region Properties
-  /** The state last read and when it stops being reused. */
-  private cached: { readonly versioned: boolean; readonly until: number } | undefined;
-  // #endregion
-
-  // #region Constructor
-  /** Binds the client and the bucket. */
-  public constructor(
-    private readonly storage: S3Client,
-    private readonly bucket: string,
-  ) {}
-  // #endregion
-
-  // #region Methods
-  /** Whether the bucket keeps versions, read again once the cached state is five minutes old. */
-  public async versioned(signal: AbortSignal): Promise<boolean> {
-    const now = Date.now();
-    if (this.cached !== undefined && this.cached.until > now) return this.cached.versioned;
-    const result = await this.storage.send(
-      new GetBucketVersioningCommand({ Bucket: this.bucket }),
-      {
-        abortSignal: signal,
-      },
-    );
-    const status: unknown = result.Status;
-    if (status !== undefined && status !== 'Enabled' && status !== 'Suspended') {
-      throw new Error('Unknown bucket versioning state.');
-    }
-    const versioned = status !== undefined;
-    this.cached = { versioned, until: now + versioningCacheMs };
-    return versioned;
+export async function readS3BucketVersioning(
+  storage: S3Client,
+  bucket: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const result = await storage.send(new GetBucketVersioningCommand({ Bucket: bucket }), {
+    abortSignal: signal,
+  });
+  const status: unknown = result.Status;
+  if (status !== undefined && status !== 'Enabled' && status !== 'Suspended') {
+    throw new Error('Unknown bucket versioning state.');
   }
-  // #endregion
+  return status !== undefined;
 }
-
 /**
  * Erases one key for good: every version and delete marker on a versioned bucket, the object
  * otherwise. A missing key is erased.
@@ -133,7 +112,7 @@ export async function hasS3ObjectHistory(
 
 /**
  * Erases one bounded page of everything under a prefix of a deleted owner: every version and
- * delete marker when the bucket is versioned (`S3BucketVersioning`), the current objects of a
+ * delete marker when the bucket is versioned (`readS3BucketVersioning`), the current objects of a
  * bucket that never had versioning. Each page restarts from the first key, so a page repeated
  * after a failure skips nothing.
  *

@@ -24,12 +24,16 @@ export interface AttachmentOrganizationErasure {
   ): Promise<void>;
 
   /**
-   * Deletes at most `limit` rows of the first attachment table of the organization that still has
-   * some, children before parents; the organization fence is kept.
+   * Deletes at most `limit` attachment facts of the outbox the relay will never send again, or
+   * else rows of the first attachment table of the organization that still has some, children
+   * before parents; the organization fence is kept.
    *
    * @returns The rows deleted, 0 once nothing is left.
    */
   deleteRecords(organizationId: string, limit: number): Promise<number>;
+
+  /** Whether an attachment fact of the organization still awaits the relay. */
+  hasUnsentFacts(organizationId: string): Promise<boolean>;
 
   /** Removes the organization from the retries of the entitlement reconciliation. */
   forgetEntitlementRetry(organizationId: string): Promise<void>;

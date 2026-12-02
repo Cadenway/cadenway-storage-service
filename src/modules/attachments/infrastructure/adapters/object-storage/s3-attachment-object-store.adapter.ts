@@ -25,8 +25,8 @@ import {
   eraseS3PrefixPage,
   hasS3ObjectHistory,
   immutableS3VersionId,
+  readS3BucketVersioning,
   restoreProofKey,
-  S3BucketVersioning,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { AttachmentObjectPage } from '../../../application/models/attachment/attachment-object-page.model.js';
@@ -245,9 +245,6 @@ export class S3AttachmentObjectStore
   /** Client configured for the browser's signed endpoint. */
   private readonly browser: S3Client;
 
-  /** Versioning state of the bucket, which decides how a permanent erasure removes history. */
-  private readonly versioning: S3BucketVersioning;
-
   /** Enables the local one-shot transfer admission policy. */
   public get oneShotUploads(): boolean {
     return this.transferTickets !== undefined;
@@ -272,7 +269,6 @@ export class S3AttachmentObjectStore
     };
     this.storage = new S3Client(options);
     this.browser = new S3Client({ ...options, endpoint: publicEndpoint });
-    this.versioning = new S3BucketVersioning(this.storage, bucket);
   }
   // #endregion
 
@@ -680,7 +676,7 @@ export class S3AttachmentObjectStore
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(STORAGE_DEADLINE_MS)]);
       return await context.with(suppressTracing(context.active()), async () => {
-        const versioned = await this.versioning.versioned(deadline);
+        const versioned = await readS3BucketVersioning(this.storage, this.bucket, deadline);
         const objects = await eraseS3PrefixPage(
           this.storage,
           this.bucket,
@@ -715,7 +711,7 @@ export class S3AttachmentObjectStore
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(STORAGE_DEADLINE_MS)]);
       await context.with(suppressTracing(context.active()), async () => {
-        const versioned = await this.versioning.versioned(deadline);
+        const versioned = await readS3BucketVersioning(this.storage, this.bucket, deadline);
         await eraseS3KeyPermanently(this.storage, this.bucket, objectKey, versioned, deadline);
       });
     } catch {

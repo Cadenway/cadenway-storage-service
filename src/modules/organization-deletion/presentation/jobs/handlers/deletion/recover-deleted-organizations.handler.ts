@@ -64,7 +64,9 @@ export class RecoverDeletedOrganizationsHandler implements OnApplicationBootstra
       signal: AbortSignal.any([job.signal, AbortSignal.timeout(RUN_BUDGET_MS)]),
       inOrganization: inDeletedOrganization,
     });
-    if (outcome.recovered > 0) {
+    if (outcome.failed > 0) {
+      this.logger.warn(outcome, 'Some missed deletions of organizations wait for a retry');
+    } else if (outcome.recovered > 0) {
       this.logger.log(outcome, 'Recovered missed deletions of organizations');
     }
   }

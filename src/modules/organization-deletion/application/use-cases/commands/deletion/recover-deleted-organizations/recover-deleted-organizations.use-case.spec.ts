@@ -29,11 +29,17 @@ function cursor(lease: Partial<Omit<RecoveryLease, 'id'>> | null) {
               cursor: null,
               fullScanStartedAt: null,
               lastFullScanAt: recentScan,
+              retries: [],
               ...lease,
             },
       ),
-    save: (_lease, next) => {
-      writes.push(`save:${String(next)}`);
+    save: (_lease, next, retries) => {
+      writes.push(
+        `save:${String(next)}` +
+          (retries.length > 0
+            ? `+${retries.map(({ organizationId }) => organizationId).join(',')}`
+            : ''),
+      );
       return Promise.resolve(true);
     },
     startFullScan: (_lease, startedAt) => {
@@ -94,7 +100,7 @@ describe('RecoverDeletedOrganizations', () => {
       },
     });
 
-    expect(outcome).toEqual({ pages: 2, recovered: 1, contended: false });
+    expect(outcome).toEqual({ pages: 2, recovered: 1, failed: 0, contended: false });
     expect(list.mock.calls.map(([start]) => start)).toEqual(['saved-cursor', 'page-2']);
     expect(contexts).toEqual([atelierNord, studioPivot]);
     expect(apply).toHaveBeenCalledWith({
@@ -103,7 +109,7 @@ describe('RecoverDeletedOrganizations', () => {
       deletedAt,
     });
     // The last page is read again by the next run, from the cursor saved before it.
-    expect(writes).toEqual(['save:page-2']);
+    expect(writes).toEqual(['save:page-2', 'save:page-2']);
     expect(release).toHaveBeenCalledWith('lease');
   });
 
@@ -120,14 +126,19 @@ describe('RecoverDeletedOrganizations', () => {
     await recover(port, list).execute(input);
 
     expect(list.mock.calls.map(([start]) => start)).toEqual([null, 'page-2']);
-    expect(writes).toEqual([`start:${now.toISOString()}`, 'save:page-2', 'complete']);
+    expect(writes).toEqual([
+      `start:${now.toISOString()}`,
+      'save:page-2',
+      'save:page-2',
+      'complete',
+    ]);
   });
 
   it('runs the first full scan and resumes an unfinished one without starting it over', async () => {
     const first = cursor({ lastFullScanAt: null });
     const list = vi.fn<DeletedOrganizationDirectory['list']>().mockResolvedValue(page([], null));
     await recover(first.port, list).execute(input);
-    expect(first.writes).toEqual([`start:${now.toISOString()}`, 'complete']);
+    expect(first.writes).toEqual([`start:${now.toISOString()}`, 'save:null', 'complete']);
 
     const resumed = cursor({
       cursor: 'page-7',
@@ -137,7 +148,7 @@ describe('RecoverDeletedOrganizations', () => {
     list.mockClear();
     await recover(resumed.port, list).execute(input);
     expect(list.mock.calls.map(([start]) => start)).toEqual(['page-7']);
-    expect(resumed.writes).toEqual(['complete']);
+    expect(resumed.writes).toEqual(['save:page-7', 'complete']);
   });
 
   it('starts the scan over when the export refuses the saved cursor', async () => {
@@ -149,7 +160,7 @@ describe('RecoverDeletedOrganizations', () => {
 
     await recover(port, list).execute(input);
 
-    expect(writes).toEqual([`start:${now.toISOString()}`, 'complete']);
+    expect(writes).toEqual([`start:${now.toISOString()}`, 'save:null', 'complete']);
     expect(list.mock.calls.map(([start]) => start)).toEqual(['rotated-cursor', null]);
   });
 
@@ -159,7 +170,7 @@ describe('RecoverDeletedOrganizations', () => {
 
     const outcome = await recover(port, list).execute(input);
 
-    expect(outcome).toEqual({ pages: 0, recovered: 0, contended: true });
+    expect(outcome).toEqual({ pages: 0, recovered: 0, failed: 0, contended: true });
     expect(list).not.toHaveBeenCalled();
   });
 
@@ -172,5 +183,71 @@ describe('RecoverDeletedOrganizations', () => {
     await expect(recover(port, list).execute(input)).rejects.toThrow('unavailable');
     expect(writes).toEqual([]);
     expect(release).toHaveBeenCalledWith('lease');
+  });
+
+  it('keeps a failing tombstone for a retry and goes on with the page and the next ones', async () => {
+    const { port, writes } = cursor({ cursor: 'saved-cursor' });
+    const list = vi
+      .fn<DeletedOrganizationDirectory['list']>()
+      .mockResolvedValueOnce(page([atelierNord, studioPivot], 'page-2'))
+      .mockResolvedValueOnce(page([], null));
+    const apply = vi.fn<ApplyOrganizationDeletion['execute']>(({ organizationId }) =>
+      organizationId === atelierNord
+        ? Promise.reject(new Error('The database is unavailable.'))
+        : Promise.resolve({ applied: true }),
+    );
+
+    await expect(recover(port, list, apply).execute(input)).resolves.toEqual({
+      pages: 2,
+      recovered: 1,
+      failed: 1,
+      contended: false,
+    });
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(writes).toEqual([`save:page-2+${atelierNord}`, `save:page-2+${atelierNord}`]);
+  });
+
+  it('tries the kept tombstones again first and forgets those it applies', async () => {
+    const { port, writes } = cursor({
+      cursor: 'page-2',
+      retries: [{ organizationId: atelierNord, deletedAt }],
+    });
+    const list = vi.fn<DeletedOrganizationDirectory['list']>().mockResolvedValue(page([], null));
+    const apply = vi
+      .fn<ApplyOrganizationDeletion['execute']>()
+      .mockResolvedValue({ applied: true });
+
+    await expect(recover(port, list, apply).execute(input)).resolves.toMatchObject({
+      recovered: 1,
+      failed: 0,
+    });
+    expect(apply).toHaveBeenCalledWith({
+      organizationId: atelierNord,
+      deletionSequence: null,
+      deletedAt,
+    });
+    expect(writes).toEqual(['save:page-2', 'save:page-2']);
+  });
+
+  it('stops before a failing tombstone once 100 are kept, without moving the cursor past it', async () => {
+    const kept = Array.from({ length: 100 }, (_, index) => ({
+      organizationId: `019a5f3c-8d2e-7c4a-9b1f-${String(index).padStart(12, '0')}`,
+      deletedAt,
+    }));
+    const { port, writes } = cursor({ cursor: 'page-3', retries: kept });
+    const list = vi
+      .fn<DeletedOrganizationDirectory['list']>()
+      .mockResolvedValueOnce(page([atelierNord, studioPivot], 'page-4'));
+    const apply = vi
+      .fn<ApplyOrganizationDeletion['execute']>()
+      .mockRejectedValue(new Error('The database is unavailable.'));
+
+    await recover(port, list, apply).execute(input);
+
+    // The 100 kept fail again, then the page stops at its first failure: Studio Pivot waits.
+    expect(apply).toHaveBeenCalledTimes(101);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.startsWith('save:page-3+')).toBe(true);
   });
 });
