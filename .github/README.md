@@ -7,7 +7,7 @@ cadenway-storage-service owns file storage for attachments. NestJS, its own Post
 | Data       | File metadata (name, type, size, author, linked task or comment); the files themselves live in object storage. |
 | API        | Signed upload and download URLs, the 25 MB per-file limit, an organization's largest files.                    |
 | Emits      | `file.uploaded`, `file.deleted`                                                                                |
-| Listens to | `task.purged (deletes its attachments)`                                                                        |
+| Listens to | `task.purged (deletes its attachments)`; `organization.deleted` (erases the files of the organization)         |
 | External   | OVH Object Storage in production, Garage locally.                                                              |
 | Phase      | After the first version                                                                                        |
 

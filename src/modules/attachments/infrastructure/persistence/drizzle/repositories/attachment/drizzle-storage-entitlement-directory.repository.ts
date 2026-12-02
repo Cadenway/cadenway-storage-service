@@ -11,7 +11,8 @@ const BEFORE_FIRST = '00000000-0000-0000-0000-000000000000';
  * `storage_byte_entitlements` and the distinct ones of `attachments` and `intake_attachments`,
  * whose primary keys lead with `organization_id`. Each distinct id is found by a skip scan (a
  * recursive step per organization, one index probe each), so a page reads `limit` probes per table
- * whatever the number of attachments of an organization.
+ * whatever the number of attachments of an organization. An organization deleted for good is left
+ * out: its rows wait for the erasure.
  */
 export class DrizzleStorageEntitlementDirectory implements StorageEntitlementDirectory {
   // #region Constructor
@@ -45,11 +46,12 @@ export class DrizzleStorageEntitlementDirectory implements StorageEntitlementDir
             )
           select id::text as id from (
             (select organization_id as id from storage_byte_entitlements
-              where organization_id > ${from}::uuid order by organization_id limit ${limit})
+              where organization_id > ${from}::uuid and not exists (select from attachment_organization_tombstones t where t.organization_id = storage_byte_entitlements.organization_id)
+              order by organization_id limit ${limit})
             union
-            (select id from attachment_organizations where id is not null limit ${limit})
+            (select id from attachment_organizations where id is not null and not exists (select from attachment_organization_tombstones t where t.organization_id = attachment_organizations.id) limit ${limit})
             union
-            (select id from intake_organizations where id is not null limit ${limit})
+            (select id from intake_organizations where id is not null and not exists (select from attachment_organization_tombstones t where t.organization_id = intake_organizations.id) limit ${limit})
           ) organizations
           order by id
           limit ${limit}`);

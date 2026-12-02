@@ -16,6 +16,7 @@ export class ApplyProfileMediaChange {
   public execute(input: ApplyProfileMediaChangeInput): Promise<ApplyProfileMediaChangeOutput> {
     return this.work.run(input.owner, async (store) => {
       const owner = await store.lockOwner(input.owner);
+      if (owner.dropsLaterFacts) return { applied: true };
       const decision = owner.change(input);
       if (decision.adoptAssetId !== null) {
         const upload = await store.lockUpload(input.owner, decision.adoptAssetId);

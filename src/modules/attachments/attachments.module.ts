@@ -29,7 +29,10 @@ import {
 import { purgeExpiredUploadReceiptsProvider } from './composition/providers/use-cases/attachment/purge-expired-upload-receipts.provider.js';
 import { listBillingAttachmentUsageProvider } from './composition/providers/use-cases/billing/list-billing-attachment-usage.provider.js';
 import { intakeAttachmentCommandProviders } from './composition/providers/use-cases/intake-attachment/intake-attachment-command.provider.js';
+import { organizationErasureProviders } from './composition/providers/use-cases/organization-erasure/organization-erasure.provider.js';
 import { attachmentSearchProjectionProviders } from './composition/providers/use-cases/search-projection/attachment-search-projection.provider.js';
+import { EraseOrganizationAttachments } from './public/organization-erasure/erase-organization-attachments.js';
+import { FenceOrganizationAttachments } from './public/organization-erasure/fence-organization-attachments.js';
 import { AttachmentsController } from './presentation/http/controllers/attachment/attachments.controller.js';
 import { BillingAttachmentUsageController } from './presentation/http/controllers/billing/billing-attachment-usage.controller.js';
 import { IntakeAttachmentsController } from './presentation/http/controllers/intake-attachment/intake-attachments.controller.js';
@@ -63,7 +66,9 @@ import { AttachmentSearchProjectionsController } from './presentation/http/contr
     billingSubscriptionChangedHandlerProvider,
     reconcileStorageEntitlementsProvider,
     reconcileStorageEntitlementsHandlerProvider(RECONCILE_STORAGE_ENTITLEMENTS_QUEUE),
+    ...organizationErasureProviders,
   ],
+  exports: [FenceOrganizationAttachments, EraseOrganizationAttachments],
 })
 export class AttachmentsModule implements NestModule {
   // #region Methods

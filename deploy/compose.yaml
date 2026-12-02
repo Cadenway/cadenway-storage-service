@@ -16,6 +16,13 @@
 # STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK (the storage-service issuer key, whose public half
 # Billing trusts) are required. Empty while it stays false.
 #
+# STORAGE_ORGANIZATION_DELETION_ENABLED consumes the deletion events of organization-service, erases
+# the organizations deleted for good and recovers missed deletions through
+# listDeletedOrganizationsInternal; once true, STORAGE_ORGANIZATION_SERVICE_URL and the secret
+# STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK (whose public half organization-service trusts for the
+# issuer storage-service) are required, and the broker grants the three storage-service durables of
+# the deletion events. Empty while it stays false.
+#
 # The S3_* variables are the object storage of the attachments, each from STORAGE_S3_* in
 # cadenway-ops. S3_ENDPOINT is where the service reaches it; S3_PUBLIC_ENDPOINT is the host the
 # browser follows in a signed URL. STORAGE_UPLOAD_RECEIPT_KEYS is the separate versioned keyring
@@ -45,6 +52,8 @@ services:
       STORAGE_BILLING_ENTITLEMENTS_ENABLED: ${STORAGE_BILLING_ENTITLEMENTS_ENABLED:-false}
       STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: ${STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED:-false}
       BILLING_SERVICE_URL: ${STORAGE_BILLING_SERVICE_URL:-}
+      STORAGE_ORGANIZATION_DELETION_ENABLED: ${STORAGE_ORGANIZATION_DELETION_ENABLED:-false}
+      ORGANIZATION_SERVICE_URL: ${STORAGE_ORGANIZATION_SERVICE_URL:-}
       STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: ${STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK:-}
       S3_ENDPOINT: ${STORAGE_S3_ENDPOINT}
       S3_PUBLIC_ENDPOINT: ${STORAGE_S3_PUBLIC_ENDPOINT}

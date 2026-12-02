@@ -15,7 +15,8 @@
 # owns, uses the JetStream API of a consumer of EVENTS, and subscribes to its own inbox prefix
 # `_INBOX.storage.>` and to `rebuild.storage.>` only. When cadenway-ops changes those permissions,
 # change them here too. `admin` stands for the user of the `nats-streams` container of cadenway-ops.
-# The local `billing` fixture can publish only `evt.subscription.changed.v1`.
+# The local `billing` fixture can publish only `evt.subscription.changed.v1`, and the local
+# `organization` fixture only the three deletion events of organization-service.
 #
 # The streams: `nats-streams` runs compose/nats/ensure-streams.sh of cadenway-ops, copied below, as
 # `admin`, the way the `nats-streams` container of cadenway-ops does. It creates EVENTS,
@@ -131,6 +132,21 @@ configs:
           }
 
           {
+            user: organization
+            password: organization
+            permissions: {
+              publish: {
+                allow: [
+                  "evt.organization.deletion-scheduled.v1",
+                  "evt.organization.deletion-cancelled.v1",
+                  "evt.organization.deleted.v1"
+                ]
+              }
+              subscribe: { allow: ["_INBOX.organization.>"] }
+            }
+          }
+
+          {
             user: storage
             password: storage
             permissions: {
@@ -175,7 +191,19 @@ configs:
                   "$$JS.API.CONSUMER.CREATE.EVENTS.storage-service__abandon-organization-logo-upload.evt.organization.logo-upload-abandoned.v1",
                   "$$JS.API.CONSUMER.INFO.EVENTS.storage-service__abandon-organization-logo-upload",
                   "$$JS.API.CONSUMER.MSG.NEXT.EVENTS.storage-service__abandon-organization-logo-upload",
-                  "$$JS.ACK.EVENTS.storage-service__abandon-organization-logo-upload.>"
+                  "$$JS.ACK.EVENTS.storage-service__abandon-organization-logo-upload.>",
+                  "$$JS.API.CONSUMER.CREATE.EVENTS.storage-service__record-organization-deletion-scheduled.evt.organization.deletion-scheduled.v1",
+                  "$$JS.API.CONSUMER.INFO.EVENTS.storage-service__record-organization-deletion-scheduled",
+                  "$$JS.API.CONSUMER.MSG.NEXT.EVENTS.storage-service__record-organization-deletion-scheduled",
+                  "$$JS.ACK.EVENTS.storage-service__record-organization-deletion-scheduled.>",
+                  "$$JS.API.CONSUMER.CREATE.EVENTS.storage-service__record-organization-deletion-cancelled.evt.organization.deletion-cancelled.v1",
+                  "$$JS.API.CONSUMER.INFO.EVENTS.storage-service__record-organization-deletion-cancelled",
+                  "$$JS.API.CONSUMER.MSG.NEXT.EVENTS.storage-service__record-organization-deletion-cancelled",
+                  "$$JS.ACK.EVENTS.storage-service__record-organization-deletion-cancelled.>",
+                  "$$JS.API.CONSUMER.CREATE.EVENTS.storage-service__erase-deleted-organization.evt.organization.deleted.v1",
+                  "$$JS.API.CONSUMER.INFO.EVENTS.storage-service__erase-deleted-organization",
+                  "$$JS.API.CONSUMER.MSG.NEXT.EVENTS.storage-service__erase-deleted-organization",
+                  "$$JS.ACK.EVENTS.storage-service__erase-deleted-organization.>"
                 ]
               }
               subscribe: { allow: ["_INBOX.storage.>", "rebuild.storage.>"] }

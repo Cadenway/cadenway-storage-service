@@ -152,6 +152,11 @@ const optionalProjectionCursorSecret = z
  *   entitlements with Billing's signed `getBillingEntitlementInternal`. Defaults to false; when true,
  *   `BILLING_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` (the Ed25519 private JWK
  *   that signs as `storage-service`, whose public key Billing must trust) are required.
+ * - `STORAGE_ORGANIZATION_DELETION_ENABLED`: consumes the deletion events of organization-service,
+ *   erases the data of the organizations deleted for good and recovers missed deletions from its
+ *   signed `listDeletedOrganizationsInternal`. Defaults to false; when true,
+ *   `ORGANIZATION_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK` (whose public key
+ *   organization-service must trust for the issuer `storage-service`) are required.
  *
  * - `S3_*`: internal and browser-facing endpoints, bucket, region and credentials are required
  *   together with `STORAGE_UPLOAD_RECEIPT_KEYS` when object storage is configured.
@@ -174,6 +179,8 @@ export type AppConfig = BaseConfig &
     readonly STORAGE_BILLING_ENTITLEMENTS_ENABLED: boolean;
     readonly STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED: boolean;
     readonly BILLING_SERVICE_URL?: string;
+    readonly STORAGE_ORGANIZATION_DELETION_ENABLED: boolean;
+    readonly ORGANIZATION_SERVICE_URL?: string;
     readonly STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK?: InternalTokenSignerConfig['INTERNAL_TOKEN_PRIVATE_JWK'];
   };
 
@@ -216,8 +223,16 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
         .enum(['true', 'false'])
         .default('false')
         .transform((value) => value === 'true'),
+      STORAGE_ORGANIZATION_DELETION_ENABLED: z
+        .enum(['true', 'false'])
+        .default('false')
+        .transform((value) => value === 'true'),
       // Compose passes an unset variable as an empty one (`:-`): both read as absent.
       BILLING_SERVICE_URL: z.preprocess(emptyAsAbsent, z.url({ protocol: /^https?$/u }).optional()),
+      ORGANIZATION_SERVICE_URL: z.preprocess(
+        emptyAsAbsent,
+        z.url({ protocol: /^https?$/u }).optional(),
+      ),
       STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK: z.preprocess(
         emptyAsAbsent,
         internalTokenSignerConfigShape.INTERNAL_TOKEN_PRIVATE_JWK.optional(),
@@ -246,6 +261,19 @@ export const appConfigSchema: z.ZodType<AppConfig> = z
           path: ['STORAGE_ENTITLEMENT_RECONCILIATION_ENABLED'],
           message:
             'Configure BILLING_SERVICE_URL and STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK with the reconciliation.',
+        });
+        return z.NEVER;
+      }
+      if (
+        config.STORAGE_ORGANIZATION_DELETION_ENABLED &&
+        (config.ORGANIZATION_SERVICE_URL === undefined ||
+          config.STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK === undefined)
+      ) {
+        context.addIssue({
+          code: 'custom',
+          path: ['STORAGE_ORGANIZATION_DELETION_ENABLED'],
+          message:
+            'Configure ORGANIZATION_SERVICE_URL and STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK with the organization deletion.',
         });
         return z.NEVER;
       }

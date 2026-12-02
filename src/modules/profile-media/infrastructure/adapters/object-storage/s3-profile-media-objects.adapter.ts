@@ -16,17 +16,21 @@ import { suppressTracing } from '@opentelemetry/core';
 import { addAbortSignal, Readable } from 'node:stream';
 
 import {
+  eraseS3KeyPermanently,
   eraseS3ObjectVersions,
   hasS3ObjectHistory,
   immutableS3VersionId,
+  readS3BucketVersioning,
   restoreProofKey,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { ProfileMediaCapability } from '../../../application/models/media/profile-media-capability.model.js';
 import type { ProfileMediaCleanupLease } from '../../../application/models/media/profile-media-cleanup-lease.model.js';
+import type { ProfileMediaLedgerObject } from '../../../application/models/media/profile-media-ledger-object.model.js';
 import type { ProfileMediaObjectPage } from '../../../application/models/media/profile-media-object-page.model.js';
 import type { ProfileMediaEraser } from '../../../application/ports/outbound/object-storage/media/profile-media-eraser.port.js';
 import type { ProfileMediaObjectInventory } from '../../../application/ports/outbound/object-storage/media/profile-media-object-inventory.port.js';
+import type { ProfileMediaOrganizationEraser } from '../../../application/ports/outbound/object-storage/media/profile-media-organization-eraser.port.js';
 import {
   ProfileMediaUnavailable,
   type ProfileMediaObjects,
@@ -190,7 +194,11 @@ async function boundedBody(
 
 /** Keeps profile transfers in a private object namespace distinct from task attachments. */
 export class S3ProfileMediaObjects
-  implements ProfileMediaObjects, ProfileMediaEraser, ProfileMediaObjectInventory
+  implements
+    ProfileMediaObjects,
+    ProfileMediaEraser,
+    ProfileMediaObjectInventory,
+    ProfileMediaOrganizationEraser
 {
   // #region Properties
   /** Preserve every candidate registered before version-aware cleanup is enabled. */
@@ -443,6 +451,37 @@ export class S3ProfileMediaObjects
     } catch (error) {
       signal?.throwIfAborted();
       if (!missing(error)) throw new ProfileMediaUnavailable();
+    }
+  }
+
+  /**
+   * Erases a logo object of a deleted organization and its proof for good, whatever their
+   * retention: every version and delete marker whenever the bucket's versioning is enabled or
+   * suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says. A versioning state that cannot be read
+   * fails the erasure.
+   */
+  public async eraseLogoObject(
+    organizationId: string,
+    object: ProfileMediaLedgerObject,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    profileMediaOwner({ kind: 'organization-logo', id: organizationId });
+    const uploadId = profileMediaIdentity(object.uploadId, true);
+    const objectId = profileMediaIdentity(object.objectId, true);
+    const key = objectId === uploadId ? stagingKey(uploadId) : candidateKey(uploadId, objectId);
+    const budget = deadline(signal);
+    try {
+      await privateRequest(async () => {
+        const versioned = await readS3BucketVersioning(this.storage, this.bucket, budget);
+        for (const erased of [key, restoreProofKey(key)]) {
+          await eraseS3KeyPermanently(this.storage, this.bucket, erased, versioned, budget);
+        }
+      });
+      signal.throwIfAborted();
+    } catch {
+      signal.throwIfAborted();
+      throw new ProfileMediaUnavailable();
     }
   }
 

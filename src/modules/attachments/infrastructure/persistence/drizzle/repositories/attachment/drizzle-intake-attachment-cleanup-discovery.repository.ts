@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 
 import type { IntakeAttachmentCleanupDiscovery } from '../../../../../application/ports/outbound/persistence/intake-attachment/intake-attachment-cleanup-discovery.port.js';
 import { intakeAttachmentCandidates } from '../../schemas/attachment/intake-attachment-candidates.schema.js';
+import { liveOrganization } from './drizzle-attachment-organization-fence.repository.js';
 
 const PAGE_SIZE = 100;
 
@@ -20,7 +21,7 @@ export class DrizzleIntakeAttachmentCleanupDiscovery implements IntakeAttachment
     after: string | null,
   ): Promise<readonly string[]> {
     const { organizationId, status, cleanupAfter } = intakeAttachmentCandidates;
-    const due = sql`${status} in ('staging', 'active', 'fenced') and ${cleanupAfter} <= ${cutoff.toISOString()}::timestamptz`;
+    const due = sql`${status} in ('staging', 'active', 'fenced') and ${cleanupAfter} <= ${cutoff.toISOString()}::timestamptz and ${liveOrganization(organizationId)}`;
     const lowerBound = after === null ? sql.empty() : sql`and ${organizationId} > ${after}::uuid`;
     return this.system.run(
       async ({ db }) => {

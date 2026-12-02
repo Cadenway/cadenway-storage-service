@@ -9,6 +9,7 @@ import type { AttachmentObjectStore } from '../../../../application/ports/outbou
 import type { IntakeAttachmentObjectEraser } from '../../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-eraser.port.js';
 import type { IntakeAttachmentObjectInventory } from '../../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-inventory.port.js';
 import type { IntakeAttachmentObjectStore } from '../../../../application/ports/outbound/object-storage/intake-attachment/intake-attachment-object-store.port.js';
+import type { AttachmentOrganizationObjectEraser } from '../../../../application/ports/outbound/object-storage/organization-erasure/attachment-organization-object-eraser.port.js';
 import { AttachmentObjectStorageError } from '../../../../application/models/attachment/attachment-object-storage-error.model.js';
 import { S3AttachmentObjectStore } from '../../../../infrastructure/adapters/object-storage/s3-attachment-object-store.adapter.js';
 import { ATTACHMENT_OBJECT_STORE } from '../../../tokens/attachment/attachment-object-store.token.js';
@@ -23,7 +24,8 @@ type ObjectStorage = AttachmentObjectStore &
   AttachmentObjectInventory &
   IntakeAttachmentObjectStore &
   IntakeAttachmentObjectEraser &
-  IntakeAttachmentObjectInventory;
+  IntakeAttachmentObjectInventory &
+  AttachmentOrganizationObjectEraser;
 
 /** Binds transfers and cleanup to the validated storage endpoints. */
 export const attachmentObjectStoreProvider: FactoryProvider<ObjectStorage> = {
@@ -42,6 +44,9 @@ export const attachmentObjectStoreProvider: FactoryProvider<ObjectStorage> = {
         copyAndVerifyIntake: rejectTransfer,
         deleteIntakeObject: rejectTransfer,
         listIntakeObjects: rejectTransfer,
+        // Storage may only be unavailable to this deployment: an erasure fails and retries.
+        eraseOrganizationObjects: rejectTransfer,
+        eraseIntakeObjectHistory: rejectTransfer,
       };
     }
 

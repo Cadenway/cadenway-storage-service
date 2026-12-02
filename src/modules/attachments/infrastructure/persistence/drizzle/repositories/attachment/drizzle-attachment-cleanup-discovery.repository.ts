@@ -4,6 +4,7 @@ import { and, asc, sql } from 'drizzle-orm';
 import type { AttachmentCleanupTask } from '../../../../../application/models/attachment/attachment-cleanup-task.model.js';
 import type { AttachmentCleanupDiscovery } from '../../../../../application/ports/outbound/persistence/attachment/attachment-cleanup-discovery.port.js';
 import { attachmentCandidates } from '../../schemas/attachment/attachment-candidates.schema.js';
+import { liveOrganization } from './drizzle-attachment-organization-fence.repository.js';
 import { attachmentTaskTombstones } from '../../schemas/attachment/attachment-task-tombstones.schema.js';
 
 const DISCOVERY_PAGE_SIZE = 100;
@@ -29,6 +30,7 @@ export class DrizzleAttachmentCleanupDiscovery implements AttachmentCleanupDisco
           .where(
             and(
               sql`${cleanupPending} = true`,
+              liveOrganization(organizationId),
               after === null
                 ? undefined
                 : sql`(${organizationId}, ${taskKey}) > (${after.organizationId}, ${after.taskKey})`,
@@ -47,7 +49,8 @@ export class DrizzleAttachmentCleanupDiscovery implements AttachmentCleanupDisco
   ): Promise<readonly string[]> {
     const { organizationId, status, cleanupAfter } = attachmentCandidates;
     const due = sql`${status} in ('staging', 'active', 'fenced')
-      and ${cleanupAfter} <= ${cutoff.toISOString()}::timestamptz`;
+      and ${cleanupAfter} <= ${cutoff.toISOString()}::timestamptz
+      and ${liveOrganization(organizationId)}`;
     const lowerBound = after === null ? sql.empty() : sql`and ${organizationId} > ${after}::uuid`;
     return this.system.run(
       async ({ db }) => {

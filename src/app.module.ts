@@ -14,6 +14,7 @@ import { appConfigSchema } from './config/app-config.js';
 import type { AppConfig } from './config/app-config.js';
 import { jobQueues } from './config/job-queues.js';
 import { AttachmentsModule } from './modules/attachments/attachments.module.js';
+import { OrganizationDeletionModule } from './modules/organization-deletion/organization-deletion.module.js';
 import { PlatformModule } from './modules/platform/platform.module.js';
 import { ProfileMediaModule } from './modules/profile-media/profile-media.module.js';
 import { UploadTransfersModule } from './modules/upload-transfers/upload-transfers.module.js';
@@ -38,7 +39,8 @@ import { UploadTransfersModule } from './modules/upload-transfers/upload-transfe
  *   that the `EVENTS` stream exists: cadenway-ops creates the streams (`manageStreams: false`), and
  *   only notification-service runs the dead-letter worker. Storage publishes attachment lifecycle
  *   and verification facts. Attachments consumes Task purge and intake decisions. Profile Media
- *   consumes authoritative Identity and Organization media decisions.
+ *   consumes authoritative Identity and Organization media decisions. Organization deletion consumes
+ *   the deletion events of organization-service.
  * - `OutboxModule`: the outbox writer, the PostgreSQL deduplicator and the relay, which polls
  *   `outbox_events` every second in a system transaction and publishes the pending rows. It runs in
  *   every replica; `for update skip locked` keeps two of them from publishing the same row.
@@ -103,6 +105,7 @@ import { UploadTransfersModule } from './modules/upload-transfers/upload-transfe
     AttachmentsModule,
     ProfileMediaModule,
     UploadTransfersModule,
+    OrganizationDeletionModule,
   ],
 })
 export class AppModule {}

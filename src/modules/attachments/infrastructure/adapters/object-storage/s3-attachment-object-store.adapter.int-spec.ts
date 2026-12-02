@@ -376,6 +376,45 @@ describe('Garage-backed attachment transfers', () => {
     expect(page.next).toBeNull();
   });
 
+  it('erases the prefix of a deleted organization page by page and leaves the others', async () => {
+    if (store === undefined || client === undefined) throw new Error('Garage was not initialized');
+    const s3 = client;
+    const deleted = '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b60';
+    const prefix = `org/${deleted}/`;
+    const kept = `org/${ORGANIZATION}/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b61`;
+    const objects = [
+      `${prefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b62`,
+      `${prefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b63`,
+      `attachment-restore-pins/${prefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b62`,
+      kept,
+    ];
+    await Promise.all(
+      objects.map((Key) => s3.send(new PutObjectCommand({ Bucket: BUCKET, Key, Body: PNG }))),
+    );
+
+    let pages = 0;
+    while (!(await store.eraseOrganizationObjects(deleted, new AbortController().signal))) {
+      pages += 1;
+      expect(pages).toBeLessThan(5);
+    }
+
+    const page = await store.listAttachmentObjects(null, new AbortController().signal);
+    const keys = page.objects.map(({ objectKey }) => objectKey);
+    expect(keys.filter((key) => key.startsWith(prefix))).toEqual([]);
+    expect(keys).toContain(kept);
+    await expect(
+      s3.send(
+        new HeadObjectCommand({
+          Bucket: BUCKET,
+          Key: `attachment-restore-pins/${prefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b62`,
+        }),
+      ),
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } });
+    await expect(
+      store.eraseOrganizationObjects(deleted, new AbortController().signal),
+    ).resolves.toBe(true);
+  });
+
   it('signs, verifies and erases an opaque intake upload while retaining its elected bytes', async () => {
     if (store === undefined) throw new Error('Garage was not initialized');
     const stagingKey = 'intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b11';
@@ -485,6 +524,7 @@ describe('versioned SeaweedFS object erasure', () => {
     let client: S3Client | undefined;
     let store: S3AttachmentObjectStore | undefined;
     let profileStore: S3ProfileMediaObjects | undefined;
+    const cleanup: (() => void)[] = [];
     try {
       const port = docker('port', container, '8333/tcp').split(':').at(-1);
       if (port === undefined || !/^\d+$/u.test(port)) {
@@ -772,7 +812,99 @@ describe('versioned SeaweedFS object erasure', () => {
         retention: 'candidate',
       });
       expect((await listVersions(unclaimedKey)).Versions ?? []).toEqual([]);
+
+      // An organization deleted for good loses every version of its prefix and restore proofs,
+      // its opaque Intake keys and its logo in use, whatever their retention, and whatever
+      // S3_ERASE_TRANSIENT_VERSIONS says: the bucket's own versioning decides.
+      const permanent = new S3AttachmentObjectStore(BUCKET, configuration, endpoint, false);
+      const permanentProfiles = new S3ProfileMediaObjects(BUCKET, configuration, endpoint, false);
+      cleanup.push(() => {
+        permanent.onModuleDestroy();
+        permanentProfiles.onModuleDestroy();
+      });
+      const deletedOrganization = '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b70';
+      const deletedPrefix = `org/${deletedOrganization}/`;
+      const ready = `${deletedPrefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b71`;
+      const masked = `${deletedPrefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b72`;
+      const keptKey = `org/${ORGANIZATION}/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b73`;
+      const deletedIntake = 'intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b74';
+      for (const Key of [ready, ready, masked, keptKey, deletedIntake, deletedIntake]) {
+        await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key, Body: PNG }));
+      }
+      await objectStore.retainCandidate(ready);
+      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: masked }));
+      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: deletedIntake }));
+      expect((await listVersions(ready)).Versions).toHaveLength(2);
+
+      let erasurePages = 0;
+      while (
+        !(await permanent.eraseOrganizationObjects(
+          deletedOrganization,
+          AbortSignal.timeout(10_000),
+        ))
+      ) {
+        erasurePages += 1;
+        expect(erasurePages).toBeLessThan(5);
+      }
+      for (const prefix of [deletedPrefix, `attachment-restore-pins/${deletedPrefix}`]) {
+        const left = await listVersions(prefix);
+        expect(left.Versions ?? []).toEqual([]);
+        expect(left.DeleteMarkers ?? []).toEqual([]);
+      }
+      expect((await listVersions(keptKey)).Versions).toHaveLength(1);
+      await permanent.eraseIntakeObjectHistory(
+        deletedOrganization,
+        deletedIntake,
+        AbortSignal.timeout(10_000),
+      );
+      expect((await listVersions(deletedIntake)).Versions ?? []).toEqual([]);
+      expect((await listVersions(deletedIntake)).DeleteMarkers ?? []).toEqual([]);
+
+      const logoInUse = {
+        owner: logo,
+        uploadId: '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b75',
+        candidateId: '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b76',
+      };
+      const logoInUseKey = `profile-media/candidate/${logoInUse.candidateId}`;
+      await profiles.putCandidate({ ...logoInUse, png: image });
+      await profiles.pinCandidateForRestore(logoInUse);
+      await permanentProfiles.eraseLogoObject(
+        ORGANIZATION,
+        { uploadId: logoInUse.uploadId, objectId: logoInUse.candidateId },
+        AbortSignal.timeout(10_000),
+      );
+      for (const key of [logoInUseKey, `attachment-restore-pins/${logoInUseKey}`]) {
+        const left = await listVersions(key);
+        expect(left.Versions ?? []).toEqual([]);
+        expect(left.DeleteMarkers ?? []).toEqual([]);
+      }
+
+      // A suspended versioning still keeps the versions written before: they are erased too.
+      const suspendedPrefix = 'org/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b77/';
+      const suspendedKey = `${suspendedPrefix}019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b78`;
+      await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: suspendedKey, Body: PNG }));
+      await s3.send(
+        new PutBucketVersioningCommand({
+          Bucket: BUCKET,
+          VersioningConfiguration: { Status: 'Suspended' },
+        }),
+      );
+      await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: suspendedKey, Body: PNG }));
+      expect((await listVersions(suspendedKey)).Versions).toHaveLength(2);
+      // The same store reads the new state: nothing it read before is reused.
+      while (
+        !(await permanent.eraseOrganizationObjects(
+          '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b77',
+          AbortSignal.timeout(10_000),
+        ))
+      ) {
+        // Each page erases what is left under the prefix.
+      }
+      const suspendedLeft = await listVersions(suspendedPrefix);
+      expect(suspendedLeft.Versions ?? []).toEqual([]);
+      expect(suspendedLeft.DeleteMarkers ?? []).toEqual([]);
     } finally {
+      for (const close of cleanup) close();
       client?.destroy();
       store?.onModuleDestroy();
       profileStore?.onModuleDestroy();

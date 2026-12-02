@@ -8,9 +8,11 @@ and OVH Object Storage stores bytes in production.
 
 ## Public entry points
 
-| Entry point | Consumers |
-| ----------- | --------- |
-| None        | None      |
+| Entry point                                                  | Consumers             |
+| ------------------------------------------------------------ | --------------------- |
+| `attachments.module`                                         | organization-deletion |
+| `public/organization-erasure/fence-organization-attachments` | organization-deletion |
+| `public/organization-erasure/erase-organization-attachments` | organization-deletion |
 
 ## Owned tables
 
@@ -18,6 +20,7 @@ and OVH Object Storage stores bytes in production.
 | -------------------------------------------- | ------------------------------------------------------------------------ |
 | `attachments`                                | Reservation and verified metadata, including `scan_status`               |
 | `attachment_candidates`                      | Staging, candidate election, and durable object cleanup                  |
+| `attachment_organization_tombstones`         | Permanent fence of each organization deleted for good                    |
 | `attachment_reconciliation_cursors`          | System-owned cursor and lease for physical object reconciliation         |
 | `attachment_task_tombstones`                 | Task key locks, permanent purge records, and pending cleanup             |
 | `attachment_upload_claims`                   | Active signing lease and encrypted response for 24-hour replay           |
@@ -194,6 +197,36 @@ issuer `storage-service` with its own `system` actor and the organization claim
   it**, cadenway-ops provisions both settings and billing-service trusts the public half of that key
   for the issuer `storage-service`; until then Billing refuses the token and each run stops at once
   with its `error`.
+
+Organization deletion calls `FenceOrganizationAttachments` in the tenant transaction that records
+`organization.deleted.v1` (or its recovery) and commits a row of
+`attachment_organization_tombstones`, never removed. From then on every tenant transaction of the
+module (attachment, Intake and cleanup units of work, and the reader of ready attachments) refuses
+the organization with
+`AttachmentOrganizationDeleted` before any statement: routes answer `404 attachment.not-found`, and
+a late `task.purged.v1`, Intake decision or `subscription.changed.v1` is acknowledged without
+effect. The cleanup discoveries and the entitlement reconciliation skip a fenced organization.
+
+`EraseOrganizationAttachments` then erases the organization in bounded, idempotent steps, each
+reading what is left as its progress. A permanent erasure removes every version and delete marker
+whenever the bucket's versioning is `Enabled` or `Suspended` (`GetBucketVersioning`, read afresh
+at every erasure call, never reused), whatever `S3_ERASE_TRANSIENT_VERSIONS` says, which governs transient cleanup
+only; a bucket that never had versioning loses its current objects. A versioning state that cannot
+be read, or object storage that is not configured, fails the step, which retries after a backoff.
+`objects` erases a page under `org/<organizationId>/` and its restore proofs under
+`attachment-restore-pins/org/<organizationId>/`; `intake-objects` erases the opaque `intake/` keys
+(staging key and `intake/` candidates) of 5 reservations, deleting each reservation with its
+candidates and claims as soon as its keys are erased; `records` deletes 500 rows at a time of the
+attachment facts of the outbox the relay will never send again (`sent` or `failed`; a `pending` or
+`leased` one stays for the relay), then of the upload claims, candidates, attachments, task
+tombstones, Intake claims, candidates and reservations, and byte entitlement of the organization,
+then removes it from the retries of the entitlement reconciliation. While a `pending` or
+`leased` fact of the organization remains, the phase does not complete: it fails with
+`AttachmentFactsUnsent` and retries after a backoff, deleting the fact once the relay has sent it
+or given it up, so no payload survives the erasure. The Search and Billing exports, read by their
+system actors, keep their own rules until the rows are erased. A step stays well inside the
+five-minute lease its caller extends between steps. No fact is emitted per erased item. Erasure
+refuses an organization without the fence. The storage principal needs `s3:GetBucketVersioning`.
 
 ## Invariants
 

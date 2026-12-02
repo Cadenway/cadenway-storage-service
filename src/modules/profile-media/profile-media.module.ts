@@ -7,6 +7,8 @@ import { profileMediaObjectStoreProvider } from './composition/providers/adapter
 import { profileMediaRuntimeProvider } from './composition/providers/adapters/media/profile-media-runtime.provider.js';
 import { profileMediaUnitOfWorkProvider } from './composition/providers/adapters/media/profile-media-unit-of-work.provider.js';
 import { profileMediaUseCaseProviders } from './composition/providers/use-cases/media/profile-media.use-cases.provider.js';
+import { FenceOrganizationLogo } from './public/media/fence-organization-logo.js';
+import { EraseOrganizationLogo } from './public/media/erase-organization-logo.js';
 import { ProfileMediaController } from './presentation/http/controllers/media/profile-media.controller.js';
 
 /** Composition boundary for private avatar and organization logo storage. */
@@ -20,6 +22,7 @@ import { ProfileMediaController } from './presentation/http/controllers/media/pr
     profileMediaMaintenanceProvider,
     ...profileMediaUseCaseProviders,
   ],
+  exports: [FenceOrganizationLogo, EraseOrganizationLogo],
 })
 export class ProfileMediaModule implements NestModule {
   // #region Methods

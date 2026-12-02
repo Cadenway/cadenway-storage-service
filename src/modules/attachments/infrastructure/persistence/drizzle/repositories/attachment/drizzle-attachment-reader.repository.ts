@@ -13,6 +13,7 @@ import type { AttachmentView } from '../../../../../application/models/attachmen
 import type { AttachmentReader } from '../../../../../application/ports/outbound/persistence/attachment/attachment-reader.port.js';
 import { attachmentTaskTombstones } from '../../schemas/attachment/attachment-task-tombstones.schema.js';
 import { attachments } from '../../schemas/attachment/attachments.schema.js';
+import { refuseDeletedOrganization } from './drizzle-attachment-organization-fence.repository.js';
 
 type AttachmentRow = typeof attachments.$inferSelect;
 
@@ -57,7 +58,10 @@ function view(row: AttachmentRow): AttachmentView {
   };
 }
 
-/** Reads bounded keyset pages of verified files in the authenticated organization. */
+/**
+ * Reads bounded keyset pages of verified files in the authenticated organization. An organization
+ * deleted for good is refused with `AttachmentOrganizationDeleted`, answered as not found.
+ */
 export class DrizzleAttachmentReader implements AttachmentReader {
   // #region Constructor
   /** Binds the kit runner which establishes tenant row-level security. */
@@ -76,7 +80,9 @@ export class DrizzleAttachmentReader implements AttachmentReader {
   } | null> {
     this.requireTenant(organizationId);
     return this.runner.run(
-      async ({ db }) => {
+      async (scope) => {
+        await refuseDeletedOrganization(scope, organizationId);
+        const { db } = scope;
         const rows = await db
           .select()
           .from(attachments)
@@ -127,7 +133,9 @@ export class DrizzleAttachmentReader implements AttachmentReader {
       invalidCursor();
     const uploadedAt = typeof rawDate === 'string' ? new Date(rawDate) : null;
     return this.runner.run(
-      async ({ db }) => {
+      async (scope) => {
+        await refuseDeletedOrganization(scope, input.organizationId);
+        const { db } = scope;
         const rows = await db
           .select()
           .from(attachments)
@@ -181,7 +189,9 @@ export class DrizzleAttachmentReader implements AttachmentReader {
     )
       invalidCursor();
     return this.runner.run(
-      async ({ db }) => {
+      async (scope) => {
+        await refuseDeletedOrganization(scope, input.organizationId);
+        const { db } = scope;
         const rows = await db
           .select()
           .from(attachments)

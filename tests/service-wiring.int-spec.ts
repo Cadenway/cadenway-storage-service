@@ -36,10 +36,12 @@ import { z } from 'zod';
 import { AppModule } from '../src/app.module.js';
 import { appConfigSchema, uploadTransferPath } from '../src/config/app-config.js';
 import {
+  ERASE_DELETED_ORGANIZATIONS_QUEUE,
   PURGE_UPLOAD_RECEIPTS_QUEUE,
   RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
   RECONCILE_PROFILE_MEDIA_QUEUE,
   RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
+  RECOVER_DELETED_ORGANIZATIONS_QUEUE,
   SWEEP_ATTACHMENT_CLEANUP_QUEUE,
   SWEEP_PROFILE_MEDIA_QUEUE,
 } from '../src/config/job-queues.js';
@@ -89,6 +91,17 @@ import { DrizzleProfileMediaTransaction } from '../src/modules/profile-media/inf
 import { ReceiveUploadTransfer } from '../src/modules/upload-transfers/application/use-cases/commands/transfers/receive-upload-transfer/receive-upload-transfer.use-case.js';
 import { LocalUploadTransfer } from '../src/modules/upload-transfers/infrastructure/adapters/object-storage/local-upload-transfer.adapter.js';
 import { createLocalUploadTransferApplication } from '../src/modules/upload-transfers/upload-transfers.module.js';
+import { AttachmentOrganizationDeleted } from '../src/modules/attachments/application/models/attachment/attachment-organization-deleted.model.js';
+import { ApplyStorageEntitlement } from '../src/modules/attachments/application/use-cases/commands/attachment/apply-storage-entitlement/apply-storage-entitlement.use-case.js';
+import { EraseOrganizationAttachments } from '../src/modules/attachments/application/use-cases/commands/organization-erasure/erase-organization-attachments/erase-organization-attachments.use-case.js';
+import { DrizzleAttachmentOrganizationErasure } from '../src/modules/attachments/infrastructure/persistence/drizzle/repositories/organization-erasure/drizzle-attachment-organization-erasure.repository.js';
+import type { OrganizationErasurePhase } from '../src/modules/organization-deletion/application/models/deletion/organization-erasure-phase.model.js';
+import { ApplyOrganizationDeletion } from '../src/modules/organization-deletion/application/use-cases/commands/deletion/apply-organization-deletion/apply-organization-deletion.use-case.js';
+import { EraseDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/deletion/erase-deleted-organizations/erase-deleted-organizations.use-case.js';
+import { RecoverDeletedOrganizations } from '../src/modules/organization-deletion/application/use-cases/commands/deletion/recover-deleted-organizations/recover-deleted-organizations.use-case.js';
+import { DrizzleOrganizationErasureQueue } from '../src/modules/organization-deletion/infrastructure/persistence/drizzle/repositories/deletion/drizzle-organization-erasure-queue.repository.js';
+import { EraseOrganizationLogo } from '../src/modules/profile-media/application/use-cases/commands/media/erase-organization-logo/erase-organization-logo.use-case.js';
+import { DrizzleProfileMediaOrganizationErasure } from '../src/modules/profile-media/infrastructure/persistence/drizzle/repositories/media/drizzle-profile-media-organization-erasure.repository.js';
 
 // The service as main.ts assembles it, on a disposable PostgreSQL and NATS.
 // `@cadenway/nest-testing` does not export its container fixtures yet and a service never depends
@@ -130,6 +143,7 @@ const platformTables = [
 /** Tables owned by the attachments module, in PostgreSQL name order. */
 const attachmentTables = [
   'attachment_candidates',
+  'attachment_organization_tombstones',
   'attachment_reconciliation_cursors',
   'attachment_task_tombstones',
   'attachment_upload_claims',
@@ -153,9 +167,11 @@ const serviceTables = [
   ...attachmentTables,
   ...platformTables,
   ...profileTables,
+  'organization_deletion_cursors',
+  'organization_deletions',
   'upload_transfer_uses',
 ].sort();
-const appliedMigrations = 11;
+const appliedMigrations = 12;
 
 /**
  * Runs `docker compose` on the throwaway project.
@@ -350,6 +366,27 @@ describe('storage-service wiring', () => {
     outgoing.writeHead(200, { 'Content-Type': 'application/json' });
     outgoing.end(JSON.stringify(answer));
   });
+  // Organization's listDeletedOrganizationsInternal: the page of each cursor the scenario gives
+  // (`start` for the first one), a refused cursor otherwise, and the requests it received.
+  const deletedOrganizationPages = new Map<string, Record<string, unknown>>();
+  const organizationRequests: { readonly url: string; readonly claims: string }[] = [];
+  const organization = createHttpServer((incoming, outgoing) => {
+    const token = (incoming.headers.authorization ?? '').replace(/^Bearer /u, '');
+    const url = new URL(incoming.url ?? '/', 'http://organization-service');
+    organizationRequests.push({
+      url: `${url.pathname}${url.search}`,
+      claims: Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    });
+    const page = deletedOrganizationPages.get(url.searchParams.get('cursor') ?? 'start');
+    outgoing.setHeader('Cache-Control', 'private, no-store');
+    if (url.pathname !== '/internal/v1/deleted-organizations' || page === undefined) {
+      outgoing.writeHead(400, { 'Content-Type': 'application/problem+json' });
+      outgoing.end(JSON.stringify({ status: 400, code: 'request.invalid' }));
+      return;
+    }
+    outgoing.writeHead(200, { 'Content-Type': 'application/json' });
+    outgoing.end(JSON.stringify(page));
+  });
   let app: NestExpressApplication | undefined;
   let signer: InternalTokenSigner;
   let migrator: pg.Pool;
@@ -423,6 +460,14 @@ describe('storage-service wiring', () => {
       'STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK',
       JSON.stringify({ ...storageSigningKey.privateJwk, kid: 'test-storage-service' }),
     );
+    await new Promise<void>((resolve) => organization.listen(0, '127.0.0.1', resolve));
+    const organizationAddress = organization.address();
+    if (organizationAddress === null || typeof organizationAddress === 'string') {
+      throw new Error('The fake Organization has no address.');
+    }
+    // The deletion consumers run; both jobs are unscheduled below, so the tests drive them.
+    vi.stubEnv('STORAGE_ORGANIZATION_DELETION_ENABLED', 'true');
+    vi.stubEnv('ORGANIZATION_SERVICE_URL', `http://127.0.0.1:${String(organizationAddress.port)}`);
     vi.stubEnv('INTERNAL_TOKEN_AUDIENCE', 'storage-service');
     vi.stubEnv(
       'INTERNAL_TOKEN_TRUSTED_ISSUERS',
@@ -451,6 +496,9 @@ describe('storage-service wiring', () => {
     app.use('/internal/v1/intake-publications', noStoreIntakeAttachmentParserErrors);
     app.use(profileMediaPaths, noStoreProfileMediaErrors);
     await app.init();
+    const scheduler = app.get(JobScheduler);
+    await scheduler.unschedule(ERASE_DELETED_ORGANIZATIONS_QUEUE, { key: 'minutely' });
+    await scheduler.unschedule(RECOVER_DELETED_ORGANIZATIONS_QUEUE, { key: 'ten-minutes' });
     signer = await InternalTokenSigner.create({
       issuer: 'api-gateway',
       privateJwk: gateway.privateJwk,
@@ -464,6 +512,11 @@ describe('storage-service wiring', () => {
       await migrator.end();
       await new Promise<void>((resolve) => {
         billing.close(() => {
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        organization.close(() => {
           resolve();
         });
       });
@@ -521,10 +574,12 @@ describe('storage-service wiring', () => {
 
   it('provisions all scheduled cleanup queues with the migrator', async () => {
     const expected = [
+      ERASE_DELETED_ORGANIZATIONS_QUEUE,
       PURGE_UPLOAD_RECEIPTS_QUEUE,
       RECONCILE_ATTACHMENT_OBJECTS_QUEUE,
       RECONCILE_PROFILE_MEDIA_QUEUE,
       RECONCILE_STORAGE_ENTITLEMENTS_QUEUE,
+      RECOVER_DELETED_ORGANIZATIONS_QUEUE,
       SWEEP_ATTACHMENT_CLEANUP_QUEUE,
       SWEEP_PROFILE_MEDIA_QUEUE,
     ];
@@ -570,9 +625,11 @@ describe('storage-service wiring', () => {
                 ? 'storage_entitlement_reconciliation_system_access'
                 : tablename === 'profile_media_cursors'
                   ? 'profile_media_cursors_system_access'
-                  : tablename === 'upload_transfer_uses'
-                    ? 'upload_transfer_uses_system_only'
-                    : `${tablename}_organization_isolation`,
+                  : tablename === 'organization_deletion_cursors'
+                    ? 'organization_deletion_cursors_system_access'
+                    : tablename === 'upload_transfer_uses'
+                      ? 'upload_transfer_uses_system_only'
+                      : `${tablename}_organization_isolation`,
         })),
     );
   });
@@ -1060,6 +1117,7 @@ describe('storage-service wiring', () => {
       expect(counts).toEqual(
         attachmentTables.map((table) =>
           organizationId === atelierNordId &&
+          table !== 'attachment_organization_tombstones' &&
           table !== 'attachment_reconciliation_cursors' &&
           table !== 'storage_entitlement_reconciliation_cursors'
             ? 1
@@ -3038,6 +3096,556 @@ describe('storage-service wiring', () => {
     expect(await schedules()).toEqual([]);
   });
 
+  it('orders the deletion events by sequence and drops every later event of a deleted organization', async () => {
+    const tenant = service().get(TenantTransactionRunner);
+    const organizationId = randomUUID();
+    const deletionId = randomUUID();
+    const publish = (subject: string, event: object, user = 'organization'): void => {
+      expect(
+        brokerAccepts(
+          { NATS_USER: user, NATS_PASSWORD: user },
+          '--inbox-prefix',
+          `_INBOX.${user}`,
+          'pub',
+          subject,
+          JSON.stringify(event),
+        ),
+      ).toBe(true);
+    };
+    const inTenant = <T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run((tx) => work(tx.client as pg.PoolClient)),
+      );
+    const processed = async (handler: string, eventId: string): Promise<void> => {
+      await vi.waitFor(
+        async () => {
+          const result = await inTenant((client) =>
+            client.query(
+              'select event_id from processed_events where consumer = $1 and event_id = $2',
+              [`storage-service__${handler}`, eventId],
+            ),
+          );
+          expect(result.rows).toHaveLength(1);
+        },
+        { timeout: 10_000, interval: 50 },
+      );
+    };
+    const state = async (): Promise<readonly unknown[]> =>
+      (
+        await inTenant((client) =>
+          client.query(
+            `select status, deletion_sequence::int as sequence, erasure_phase as phase
+             from organization_deletions where organization_id = $1`,
+            [organizationId],
+          ),
+        )
+      ).rows as readonly unknown[];
+    const owner = { type: 'user', id: camilleMartinId };
+    const scheduled = (deletionSequence: number) => ({
+      id: randomUUID(),
+      occurredAt: '2026-12-02T10:00:00.000Z',
+      organizationId,
+      actor: owner,
+      version: deletionSequence + 4,
+      deletionId,
+      deletionSequence,
+      deleteAt: '2027-01-01T10:00:00.000Z',
+      organization: { name: 'Atelier Nord' },
+    });
+
+    // The cancellation of deletion 1 arrives before its scheduling, which then changes nothing.
+    const cancelled = {
+      id: randomUUID(),
+      occurredAt: '2026-12-05T08:30:00.000Z',
+      organizationId,
+      actor: owner,
+      version: 6,
+      deletionId,
+      deletionSequence: 2,
+    };
+    publish('evt.organization.deletion-cancelled.v1', cancelled);
+    await processed('record-organization-deletion-cancelled', cancelled.id);
+    const late = scheduled(1);
+    publish('evt.organization.deletion-scheduled.v1', late);
+    await processed('record-organization-deletion-scheduled', late.id);
+    expect(await state()).toEqual([{ status: 'cancelled', sequence: 2, phase: null }]);
+
+    const again = scheduled(3);
+    publish('evt.organization.deletion-scheduled.v1', again);
+    await processed('record-organization-deletion-scheduled', again.id);
+    expect(await state()).toEqual([{ status: 'scheduled', sequence: 3, phase: null }]);
+
+    // The final deletion wins even with a lower sequence, and fences the organization's data.
+    const deleted = {
+      id: randomUUID(),
+      occurredAt: '2027-01-01T10:00:05.000Z',
+      organizationId,
+      actor: { type: 'system', id: 'organization-service' },
+      version: 8,
+      deletionId,
+      deletionSequence: 2,
+      ownerUserId: camilleMartinId,
+      organization: { name: 'Atelier Nord' },
+    };
+    publish('evt.organization.deleted.v1', deleted);
+    await processed('erase-deleted-organization', deleted.id);
+    expect(await state()).toEqual([
+      { status: 'deleted', sequence: 3, phase: 'attachment-objects' },
+    ]);
+    const fences = await inTenant(async (client) => ({
+      attachments: (
+        await client.query(
+          'select organization_id from attachment_organization_tombstones where organization_id = $1',
+          [organizationId],
+        )
+      ).rows.length,
+      logo: (
+        await client.query(
+          `select deleted from profile_media_owners
+           where owner_kind = 'organization-logo' and owner_id = $1`,
+          [organizationId],
+        )
+      ).rows,
+    }));
+    expect(fences).toEqual({ attachments: 1, logo: [{ deleted: true }] });
+
+    // Every later event of the organization changes nothing and recreates nothing.
+    const after = scheduled(9);
+    publish('evt.organization.deletion-scheduled.v1', after);
+    await processed('record-organization-deletion-scheduled', after.id);
+    publish('evt.organization.deleted.v1', { ...deleted, id: randomUUID() });
+    expect(await state()).toEqual([
+      { status: 'deleted', sequence: 3, phase: 'attachment-objects' },
+    ]);
+    const snapshot: SubscriptionChangedV1 = {
+      id: randomUUID(),
+      occurredAt: '2027-01-01T10:05:00.000Z',
+      organizationId,
+      actor: { type: 'system', id: 'billing-service' },
+      version: 2,
+      plan: 'team',
+      seatLimit: 18,
+      storageByteLimit: 100_000_000_000,
+    };
+    publish('evt.subscription.changed.v1', snapshot, 'billing');
+    await processed('apply-storage-byte-entitlement', snapshot.id);
+    const entitlements = await inTenant((client) =>
+      client.query('select version from storage_byte_entitlements where organization_id = $1', [
+        organizationId,
+      ]),
+    );
+    expect(entitlements.rows).toEqual([]);
+    await expect(
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        service().get(ApplyStorageEntitlement).execute({
+          organizationId,
+          version: 3,
+          plan: 'team',
+          seatLimit: 18,
+          limitBytes: 100_000_000_000n,
+        }),
+      ),
+    ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
+    // Reads are fenced too, and answered as an unknown attachment.
+    const reader = service().get(DrizzleAttachmentReader);
+    await expect(
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        reader.listLargest({ organizationId, cursor: null, limit: 10 }),
+      ),
+    ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
+    await expect(
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        reader.findReady(organizationId, 'CAD-482', randomUUID()),
+      ),
+    ).rejects.toBeInstanceOf(AttachmentOrganizationDeleted);
+  }, 60_000);
+
+  it('erases a deleted organization in resumable steps and keeps the other organizations', async () => {
+    const tenant: TenantTransactionRunner = service().get(TenantTransactionRunner);
+    const system: SystemTransactionRunner = service().get(SystemTransactionRunner);
+    const [deletedId, keptId] = [randomUUID(), randomUUID()];
+    const attachmentId = randomUUID();
+    const publicationId = randomUUID();
+    const uploadId = randomUUID();
+    const inOrganization = <T>(organizationId: string, work: () => Promise<T>): Promise<T> =>
+      runWithOrganizationContext(
+        { organizationId, actor: { type: 'system', id: null }, role: null, scopes: [] },
+        work,
+      );
+    const erasedTables = [
+      ...attachmentTables.filter(
+        (table) =>
+          table !== 'attachment_organization_tombstones' &&
+          table !== 'attachment_reconciliation_cursors' &&
+          table !== 'storage_entitlement_reconciliation_cursors',
+      ),
+      'profile_media_objects',
+      'profile_media_receipts',
+      'profile_media_uploads',
+    ];
+    const seed = (organizationId: string, intakeKey: string, upload: string) =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const objectKey = `org/${organizationId}/${attachmentId}`;
+          const statements: readonly [string, readonly unknown[]][] = [
+            [
+              `insert into attachments
+                (organization_id, id, task_key, author_user_id, object_key, staging_object_key,
+                 file_name, content_type, size_bytes, status, version, reserved_at, expires_at)
+                values ($1, $2, 'CAD-482', $3, $4, $4 || '/staging', 'sprint-14.pdf',
+                        'application/pdf', 128, 'pending', 1, now(), now() + interval '5 minutes')`,
+              [organizationId, attachmentId, camilleMartinId, objectKey],
+            ],
+            [
+              `insert into attachment_candidates
+                (organization_id, attachment_id, object_key, cleanup_after)
+                values ($1, $2, $3, now() + interval '5 minutes')`,
+              [organizationId, attachmentId, `${objectKey}/candidate`],
+            ],
+            [
+              `insert into attachment_task_tombstones (organization_id, task_key)
+                values ($1, 'CAD-482')`,
+              [organizationId],
+            ],
+            [
+              `insert into attachment_upload_claims
+                (organization_id, actor_id, task_key, key_digest, fingerprint, key_id, nonce,
+                 ciphertext, auth_tag, expires_at)
+                values ($1, $2, 'CAD-482', 'test-digest', 'test-fingerprint', 'test-key',
+                        $3, $4, $5, now() + interval '1 day')`,
+              [
+                organizationId,
+                camilleMartinId,
+                Buffer.alloc(12),
+                Buffer.from([1]),
+                Buffer.alloc(16),
+              ],
+            ],
+            [
+              `insert into intake_attachments (organization_id, publication_id, id, status, decided_at)
+                values ($1, $2, $3, 'released', now())`,
+              [organizationId, publicationId, attachmentId],
+            ],
+            [
+              `insert into intake_attachment_candidates
+                (organization_id, publication_id, attachment_id, object_key, status, cleanup_after)
+                values ($1, $2, $3, $4, 'fenced', now() + interval '5 minutes')`,
+              [organizationId, publicationId, attachmentId, intakeKey],
+            ],
+            [
+              `insert into intake_attachment_upload_claims
+                (organization_id, publication_id, attachment_id, fingerprint, expires_at)
+                values ($1, $2, $3, 'test-fingerprint', now() + interval '1 day')`,
+              [organizationId, publicationId, attachmentId],
+            ],
+            [
+              `insert into storage_byte_entitlements (organization_id, version, limit_bytes)
+                values ($1, 1, 3000000000)`,
+              [organizationId],
+            ],
+            [
+              `insert into profile_media_owners (organization_id, owner_kind, owner_id)
+                values ($1, 'organization-logo', $1)`,
+              [organizationId],
+            ],
+            [
+              `insert into profile_media_uploads
+                (organization_id, owner_kind, owner_id, upload_id, status, uploader_user_id,
+                 content_type, size_bytes, expires_at)
+                values ($1, 'organization-logo', $1, $2, 'pending', $3, 'image/png', 128,
+                        now() + interval '5 minutes')`,
+              [organizationId, upload, camilleMartinId],
+            ],
+            [
+              `insert into profile_media_objects
+                (organization_id, owner_kind, owner_id, upload_id, object_id, role, status,
+                 cleanup_after)
+                values ($1, 'organization-logo', $1, $2, $2, 'staging', 'active',
+                        now() + interval '5 minutes')`,
+              [organizationId, upload],
+            ],
+            [
+              `insert into profile_media_receipts (organization_id, owner_kind, owner_id, upload_id)
+                values ($1, 'organization-logo', $1, $2)`,
+              [organizationId, upload],
+            ],
+          ];
+          for (const [statement, values] of statements) {
+            await tx.client.query(statement, [...values]);
+          }
+        }),
+      );
+    const counts = (organizationId: string) =>
+      runWithOrganizationContext(memberOf(organizationId), () =>
+        tenant.run(async (tx) => {
+          const result: Record<string, number> = {};
+          for (const table of erasedTables) {
+            const count = await tx.client.query(
+              `select count(*)::int as count from ${table} where organization_id = $1`,
+              [organizationId],
+            );
+            const rows = count.rows as readonly { readonly count: number }[];
+            result[table] = rows[0]?.count ?? -1;
+          }
+          return result;
+        }),
+      );
+    // Opaque Intake keys and profile media uploads are unique across organizations.
+    await seed(deletedId, `intake/${attachmentId}`, uploadId);
+    await seed(keptId, `intake/${randomUUID()}`, randomUUID());
+    const seeded = Object.fromEntries(erasedTables.map((table) => [table, 1]));
+    expect(await counts(deletedId)).toEqual(seeded);
+    // A relayed fact is never sent again; a pending one stays for the relay (not due in this run).
+    const [relayedFact, pendingFact] = [randomUUID(), randomUUID()];
+    const outbox = (statement: string, values: readonly unknown[]) =>
+      runWithOrganizationContext(memberOf(deletedId), () =>
+        tenant.run((tx) => tx.client.query(statement, [...values])),
+      );
+    await outbox(
+      `insert into outbox_events
+        (id, event_name, subject, stream, organization_id, payload, status, sent_at, next_attempt_at)
+        values ($1, 'file.uploaded.v1', 'evt.file.uploaded.v1', 'EVENTS', $3, '{}', 'sent', now(),
+                now()),
+               ($2, 'file.deleted.v1', 'evt.file.deleted.v1', 'EVENTS', $3, '{}', 'pending', null,
+                now() + interval '1 day')`,
+      [relayedFact, pendingFact, deletedId],
+    );
+
+    const apply = service().get(ApplyOrganizationDeletion);
+    const deletedAt = new Date('2027-01-01T10:00:05Z');
+    await expect(
+      inOrganization(deletedId, () =>
+        apply.execute({ organizationId: deletedId, deletionSequence: 2, deletedAt }),
+      ),
+    ).resolves.toEqual({ applied: true });
+    const erasure = new DrizzleOrganizationErasureQueue(system);
+    // Nothing is erased before the delay that outlasts the writes admitted before the fence.
+    await expect(erasure.claimNext()).resolves.toBeNull();
+    const due = (set: ReturnType<typeof sql>) =>
+      system.run(({ db }) =>
+        db.execute(
+          sql`update organization_deletions set ${set} where organization_id = ${deletedId}::uuid`,
+        ),
+      );
+    await due(sql`erase_after = now() - interval '1 second'`);
+
+    const erased: string[] = [];
+    let logoOutage = true;
+    const attachments = new EraseOrganizationAttachments(
+      new DrizzleAttachmentOrganizationErasure(tenant, system),
+      {
+        eraseOrganizationObjects: (organizationId) => {
+          erased.push(`prefix:${organizationId}`);
+          return Promise.resolve(true);
+        },
+        eraseIntakeObjectHistory: (_organizationId, objectKey) => {
+          erased.push(objectKey);
+          return Promise.resolve();
+        },
+      },
+    );
+    const logos = new EraseOrganizationLogo(new DrizzleProfileMediaOrganizationErasure(tenant), {
+      eraseLogoObject: (_organizationId, object) => {
+        if (logoOutage) {
+          logoOutage = false;
+          return Promise.reject(new Error('Object storage is unavailable.'));
+        }
+        erased.push(`logo:${object.objectId}`);
+        return Promise.resolve();
+      },
+    });
+    const phases: Record<
+      OrganizationErasurePhase,
+      'objects' | 'intake-objects' | 'records' | null
+    > = {
+      'attachment-objects': 'objects',
+      'intake-objects': 'intake-objects',
+      logos: null,
+      'attachment-records': 'records',
+    };
+    const eraser = new EraseDeletedOrganizations(
+      erasure,
+      {
+        async erase(organizationId, phase, signal) {
+          const step = phases[phase];
+          return step === null
+            ? (await logos.execute({ organizationId, signal })).done
+            : (await attachments.execute({ organizationId, phase: step, signal })).done;
+        },
+      },
+      { now: () => new Date() },
+    );
+    const run = () => eraser.execute({ signal: new AbortController().signal, inOrganization });
+    const progress = async (): Promise<readonly unknown[]> =>
+      (
+        await system.run(({ db }) =>
+          db.execute(sql`
+            select erasure_phase as phase, erased_at is not null as erased,
+              leased_until > now() as waiting
+            from organization_deletions where organization_id = ${deletedId}::uuid`),
+        )
+      ).rows;
+
+    // The object storage outage stops the logo phase: the phase is saved and backed off.
+    await expect(run()).resolves.toEqual({ steps: 3, erased: 0, failures: 1 });
+    expect(await progress()).toEqual([{ phase: 'logos', erased: false, waiting: true }]);
+    expect(erased).toEqual([`prefix:${deletedId}`, `intake/${attachmentId}`]);
+    await expect(run()).resolves.toEqual({ steps: 0, erased: 0, failures: 0 });
+
+    // Another worker resumes the saved phase once the backoff ends.
+    await due(sql`leased_until = null`);
+    // Everything is erased but a fact the relay has not sent yet: the erasure waits for it.
+    await expect(run()).resolves.toMatchObject({ erased: 0, failures: 1 });
+    expect(erased).toEqual([`prefix:${deletedId}`, `intake/${attachmentId}`, `logo:${uploadId}`]);
+    expect(await progress()).toEqual([
+      { phase: 'attachment-records', erased: false, waiting: true },
+    ]);
+    expect(await counts(deletedId)).toEqual(
+      Object.fromEntries(erasedTables.map((table) => [table, 0])),
+    );
+    const facts = () =>
+      outbox('select id::text as id from outbox_events where organization_id = $1 order by id', [
+        deletedId,
+      ]);
+    expect((await facts()).rows).toEqual([{ id: pendingFact }]);
+
+    // Once the relay has sent it, the erasure deletes it and completes: no payload survives.
+    await outbox(`update outbox_events set status = 'sent', sent_at = now() where id = $1`, [
+      pendingFact,
+    ]);
+    await due(sql`leased_until = null`);
+    await expect(run()).resolves.toMatchObject({ erased: 1, failures: 0 });
+    expect(await progress()).toEqual([{ phase: 'done', erased: true, waiting: null }]);
+    expect((await facts()).rows).toEqual([]);
+    expect(await counts(keptId)).toEqual(seeded);
+    const fences = await runWithOrganizationContext(memberOf(deletedId), () =>
+      tenant.run(async (tx) => ({
+        attachments: (
+          await tx.client.query(
+            'select count(*)::int as count from attachment_organization_tombstones',
+          )
+        ).rows,
+        logo: (
+          await tx.client.query(
+            `select deleted, asset_id from profile_media_owners where owner_kind = 'organization-logo'`,
+          )
+        ).rows,
+      })),
+    );
+    expect(fences).toEqual({
+      attachments: [{ count: 1 }],
+      logo: [{ deleted: true, asset_id: null }],
+    });
+
+    // A repeated erasure or deletion changes nothing.
+    await expect(run()).resolves.toEqual({ steps: 0, erased: 0, failures: 0 });
+    await expect(
+      inOrganization(deletedId, () =>
+        apply.execute({ organizationId: deletedId, deletionSequence: null, deletedAt }),
+      ),
+    ).resolves.toEqual({ applied: false });
+
+    await runWithOrganizationContext(memberOf(keptId), () =>
+      tenant.run(async (tx) => {
+        for (const table of [
+          'attachment_upload_claims',
+          'attachment_candidates',
+          'attachments',
+          'attachment_task_tombstones',
+          'intake_attachment_upload_claims',
+          'intake_attachment_candidates',
+          'intake_attachments',
+          'storage_byte_entitlements',
+          'profile_media_objects',
+          'profile_media_receipts',
+          'profile_media_uploads',
+          'profile_media_owners',
+        ]) {
+          await tx.client.query(`delete from ${table}`);
+        }
+      }),
+    );
+  }, 60_000);
+
+  it('recovers missed deletions from the signed export and resumes after its saved cursor', async () => {
+    const system = service().get(SystemTransactionRunner);
+    await system.run(({ db }) => db.execute(sql`delete from organization_deletion_cursors`));
+    const [first, second, third] = [randomUUID(), randomUUID(), randomUUID()];
+    const tombstone = (organizationId: string) => ({
+      organizationId,
+      deletedAt: '2026-11-20T03:00:00Z',
+      ownerUserId: camilleMartinId,
+      organization: { name: 'Studio Pivot' },
+    });
+    const recover = service().get(RecoverDeletedOrganizations);
+    const run = () =>
+      recover.execute({
+        signal: new AbortController().signal,
+        inOrganization: (organizationId, work) =>
+          runWithOrganizationContext(
+            { organizationId, actor: { type: 'system', id: null }, role: null, scopes: [] },
+            work,
+          ),
+      });
+    const recorded = async (): Promise<readonly unknown[]> =>
+      (
+        await system.run(({ db }) =>
+          db.execute(sql`
+            select deletion.organization_id::text as id, deletion.status,
+              deletion.deletion_sequence::int as sequence,
+              fence.organization_id is not null as fenced
+            from organization_deletions deletion
+            left join attachment_organization_tombstones fence using (organization_id)
+            where deletion.organization_id in (${first}::uuid, ${second}::uuid, ${third}::uuid)
+            order by deletion.organization_id`),
+        )
+      ).rows;
+    const fenced = (id: string) => ({ id, status: 'deleted', sequence: 0, fenced: true });
+    const requested = () => organizationRequests.map(({ url }) => url);
+
+    deletedOrganizationPages.clear();
+    organizationRequests.length = 0;
+    deletedOrganizationPages.set('start', { items: [tombstone(first)], nextCursor: 'page-2' });
+    deletedOrganizationPages.set('page-2', { items: [tombstone(second)], nextCursor: null });
+    await expect(run()).resolves.toEqual({ pages: 2, recovered: 2, failed: 0, contended: false });
+    expect(await recorded()).toEqual([first, second].sort().map(fenced));
+    expect(requested()).toEqual([
+      '/internal/v1/deleted-organizations?limit=100',
+      '/internal/v1/deleted-organizations?limit=100&cursor=page-2',
+    ]);
+    const claims: unknown = JSON.parse(organizationRequests[0]?.claims ?? '{}');
+    expect(claims).toMatchObject({ iss: 'storage-service', aud: 'organization-service' });
+    expect(JSON.stringify(claims)).not.toContain(first);
+
+    // A deletion committed later is on the last page, which the next run reads again.
+    organizationRequests.length = 0;
+    deletedOrganizationPages.set('page-2', {
+      items: [tombstone(second), tombstone(third)],
+      nextCursor: null,
+    });
+    await expect(run()).resolves.toEqual({ pages: 1, recovered: 1, failed: 0, contended: false });
+    expect(requested()).toEqual(['/internal/v1/deleted-organizations?limit=100&cursor=page-2']);
+    expect(await recorded()).toEqual([first, second, third].sort().map(fenced));
+
+    // A cursor the export no longer accepts starts the scan over.
+    organizationRequests.length = 0;
+    deletedOrganizationPages.clear();
+    deletedOrganizationPages.set('start', { items: [], nextCursor: null });
+    await expect(run()).resolves.toEqual({ pages: 1, recovered: 0, failed: 0, contended: false });
+    expect(requested()).toEqual([
+      '/internal/v1/deleted-organizations?limit=100&cursor=page-2',
+      '/internal/v1/deleted-organizations?limit=100',
+    ]);
+    const cursor = await system.run(({ db }) =>
+      db.execute(sql`
+        select cursor, lease_id, full_scan_started_at is null as idle,
+          last_full_scan_at is not null as scanned
+        from organization_deletion_cursors`),
+    );
+    // The first run and the restart were full scans from the first page, both completed.
+    expect(cursor.rows).toEqual([{ cursor: null, lease_id: null, idle: true, scanned: true }]);
+  }, 60_000);
+
   it('runs against a broker that enforces the permissions of cadenway-ops', () => {
     const storage = { NATS_USER: 'storage', NATS_PASSWORD: 'storage' };
 
@@ -3054,6 +3662,9 @@ describe('storage-service wiring', () => {
       'apply-organization-logo-change',
       'abandon-organization-logo-upload',
       'apply-storage-byte-entitlement',
+      'record-organization-deletion-scheduled',
+      'record-organization-deletion-cancelled',
+      'erase-deleted-organization',
     ]) {
       expect(
         brokerAccepts(
