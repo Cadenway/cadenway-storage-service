@@ -23,7 +23,8 @@ const RETRY_CAPACITY = 100;
 const RETRY_RUNS = 3;
 
 /** How one organization ended. */
-type Visit = 'applied' | 'kept' | 'anomaly' | 'failed' | 'interrupted' | 'unauthorized';
+type Visit =
+  'applied' | 'kept' | 'anomaly' | 'failed' | 'tripped' | 'interrupted' | 'unauthorized' | 'outage';
 
 /** The mutable outcome of a run. */
 type Outcome = {
@@ -51,7 +52,10 @@ type Outcome = {
  * goes to its back, for three runs at most, then waits for the next pass of the cursor. It then
  * moves the cursor on, 200 organizations in all. It stops taking work once `input.signal` aborts,
  * which also aborts the Billing call in flight; the cursor moves past an organization only once the
- * run is done with it. Billing refusing Storage's token stops the run at once.
+ * run is done with it. Billing refusing Storage itself (its token, issuer or actor) or a circuit
+ * breaker already open stops the run at once, before the organization in hand; a request that fails
+ * and opens the breaker is charged to its organization as a failure, and the run stops before the
+ * next one, so a failing organization never pins the run.
  */
 export class ReconcileStorageEntitlements {
   // #region Constructor
@@ -77,6 +81,7 @@ export class ReconcileStorageEntitlements {
       interrupted: false,
       contended: false,
       unauthorized: false,
+      outage: false,
     };
     const lease = await this.cursor.acquire();
     if (lease === null) return { ...outcome, contended: true };
@@ -107,7 +112,9 @@ export class ReconcileStorageEntitlements {
       outcome.visited += 1;
       if (visit === 'applied') outcome.applied += 1;
       else if (visit === 'anomaly') outcome.anomalousOrganizationIds.push(organizationId);
-      else if (visit === 'failed') outcome.failedOrganizationIds.push(organizationId);
+      else if (visit === 'failed' || visit === 'tripped') {
+        outcome.failedOrganizationIds.push(organizationId);
+      }
     };
     let after: string | null = initial.after;
     let retries = [...initial.retries];
@@ -118,17 +125,15 @@ export class ReconcileStorageEntitlements {
       if (stopped()) break;
       const visit = await this.visit(retry.organizationId, input);
       if (visit === 'interrupted') break;
-      if (visit === 'unauthorized') {
-        outcome.unauthorized = true;
-        return;
-      }
+      if (this.stopsTheRun(visit, outcome)) return;
       retried.add(retry.organizationId);
       retries = retries.filter(({ organizationId }) => organizationId !== retry.organizationId);
-      if (visit === 'failed' && retry.runsLeft > 1) {
+      if ((visit === 'failed' || visit === 'tripped') && retry.runsLeft > 1) {
         retries.push({ organizationId: retry.organizationId, runsLeft: retry.runsLeft - 1 });
       }
       record(retry.organizationId, visit);
       if (!(await save({ after, retries }))) return;
+      if (this.trips(visit, outcome)) return;
     }
 
     while (outcome.visited < ORGANIZATIONS_PER_RUN && !stopped()) {
@@ -143,25 +148,47 @@ export class ReconcileStorageEntitlements {
       }
       for (const organizationId of page) {
         if (stopped()) break;
+        let visit: Visit = 'kept';
         // A pending or just retried organization is not visited twice in a run.
         const pending = retries.some((retry) => retry.organizationId === organizationId);
         if (!pending && !retried.has(organizationId)) {
-          const visit = await this.visit(organizationId, input);
+          visit = await this.visit(organizationId, input);
           if (visit === 'interrupted') break;
-          if (visit === 'unauthorized') {
-            outcome.unauthorized = true;
-            return;
-          }
-          if (visit === 'failed' && retries.length < RETRY_CAPACITY) {
+          if (this.stopsTheRun(visit, outcome)) return;
+          if ((visit === 'failed' || visit === 'tripped') && retries.length < RETRY_CAPACITY) {
             retries = [...retries, { organizationId, runsLeft: RETRY_RUNS }];
           }
           record(organizationId, visit);
         }
         after = organizationId;
         if (!(await save({ after, retries }))) return;
+        if (this.trips(visit, outcome)) return;
       }
     }
     outcome.interrupted = stopped();
+  }
+
+  /**
+   * Whether a visit stops the whole run before its organization, recording why: Billing refusing
+   * Storage itself, or a circuit breaker already open (no request was sent). Either holds for every
+   * organization, so the organization in hand is neither passed by the cursor nor charged a retry.
+   */
+  private stopsTheRun(visit: Visit, outcome: Outcome): boolean {
+    if (visit === 'unauthorized') outcome.unauthorized = true;
+    else if (visit === 'outage') outcome.outage = true;
+    else return false;
+    return true;
+  }
+
+  /**
+   * Whether a visit, already recorded and saved as a failure of its organization, stops the run
+   * before the next one: its request failed and opened the circuit breaker (`tripped`), so the next
+   * organizations would not be asked.
+   */
+  private trips(visit: Visit, outcome: Outcome): boolean {
+    if (visit !== 'tripped') return false;
+    outcome.outage = true;
+    return true;
   }
 
   /** Asks Billing for one organization and applies its snapshot. */
@@ -171,7 +198,13 @@ export class ReconcileStorageEntitlements {
   ): Promise<Visit> {
     const answer: BillingEntitlementAnswer = await this.billing.find(organizationId, input.signal);
     if (input.signal.aborted) return 'interrupted';
-    if (answer.failure === 'unauthorized') return 'unauthorized';
+    if (
+      answer.failure === 'unauthorized' ||
+      answer.failure === 'outage' ||
+      answer.failure === 'tripped'
+    ) {
+      return answer.failure;
+    }
     if (answer.snapshot === null) return 'failed';
     const { snapshot } = answer;
     try {

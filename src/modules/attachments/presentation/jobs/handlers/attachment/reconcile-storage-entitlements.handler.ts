@@ -29,7 +29,8 @@ function inStorageOrganization<T>(organizationId: string, work: () => Promise<T>
  * once, harmlessly, when the switch is on again. A run stops taking work at its deadline. An
  * organization passed over (Billing confirmed nothing, or applying failed) is logged by id only, at
  * `warn`; the run itself succeeds, so one organization never holds the others back. Billing refusing
- * Storage's own token stops the run and logs one `error` instead (`upstream.unauthorized`).
+ * Storage itself (`upstream.unauthorized`, `403 auth.issuer-not-allowed` or `auth.actor-not-allowed`)
+ * stops the run and logs one `error` instead; an open circuit breaker stops it with one `warn`.
  */
 export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstrap {
   // #region Properties
@@ -77,18 +78,27 @@ export class ReconcileStorageEntitlementsHandler implements OnApplicationBootstr
       signal: AbortSignal.any([job.signal, AbortSignal.timeout(this.runBudgetMs)]),
       inOrganization: inStorageOrganization,
     });
+    // The organizations passed over before the run ended, whatever ended it.
+    const passedOver =
+      outcome.failedOrganizationIds.length > 0 || outcome.anomalousOrganizationIds.length > 0;
+    if (passedOver) {
+      this.logger.warn(outcome, 'Storage entitlement reconciliation passed organizations over');
+    }
     if (outcome.unauthorized) {
       // One configuration defect for every organization, not a failure of one: the key of Storage
-      // is missing from Billing's trusted issuers, or differs. Neither the token nor a body is kept.
+      // is missing from Billing's trusted issuers or differs, or its issuer or actor is not allowed.
+      // Neither the token nor a body is kept.
       this.logger.error(
-        { code: 'upstream.unauthorized', service: 'billing-service', visited: outcome.visited },
-        'Billing refused the token of storage-service; the reconciliation stopped',
+        { reason: 'storage-refused', service: 'billing-service', visited: outcome.visited },
+        'Billing refused storage-service itself; the reconciliation stopped',
       );
-      return;
-    }
-    if (outcome.failedOrganizationIds.length > 0 || outcome.anomalousOrganizationIds.length > 0) {
-      this.logger.warn(outcome, 'Storage entitlement reconciliation passed organizations over');
-    } else if (outcome.applied > 0 || outcome.interrupted) {
+    } else if (outcome.outage) {
+      // Billing is down for every organization: the run stopped before the next one.
+      this.logger.warn(
+        { reason: 'circuit-open', service: 'billing-service', visited: outcome.visited },
+        'Billing is unavailable; the reconciliation stopped and resumes on the next run',
+      );
+    } else if (!passedOver && (outcome.applied > 0 || outcome.interrupted)) {
       this.logger.log(outcome, 'Storage entitlements reconciled');
     }
   }
