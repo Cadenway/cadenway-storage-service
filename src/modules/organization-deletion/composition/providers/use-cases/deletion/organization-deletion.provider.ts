@@ -44,7 +44,9 @@ export const organizationDeletionUseCaseProviders: readonly FactoryProvider[] = 
       system: SystemTransactionRunner,
       data: OrganizationDataEraser,
     ): EraseDeletedOrganizations =>
-      new EraseDeletedOrganizations(new DrizzleOrganizationErasureQueue(system), data),
+      new EraseDeletedOrganizations(new DrizzleOrganizationErasureQueue(system), data, {
+        now: () => new Date(),
+      }),
   },
   {
     // Built with the client of organization-service signed as `storage-service` whenever
@@ -70,6 +72,7 @@ export const organizationDeletionUseCaseProviders: readonly FactoryProvider[] = 
         new DrizzleRecoveryCursor(system),
         new HttpDeletedOrganizations(client),
         apply,
+        { now: () => new Date() },
       );
     },
   },

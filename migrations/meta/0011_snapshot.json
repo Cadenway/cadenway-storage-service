@@ -1,5 +1,5 @@
 {
-  "id": "e8a68170-e1a5-44cc-b9c4-cba630c9d3dc",
+  "id": "5dcb70be-d385-49ff-b005-e819920b4b0b",
   "prevId": "ba91d020-4b80-4de4-abe9-7bb8ff149e5f",
   "version": "7",
   "dialect": "postgresql",
@@ -1361,6 +1361,18 @@
         "cursor": {
           "name": "cursor",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "full_scan_started_at": {
+          "name": "full_scan_started_at",
+          "type": "timestamp (3) with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_full_scan_at": {
+          "name": "last_full_scan_at",
+          "type": "timestamp (3) with time zone",
           "primaryKey": false,
           "notNull": false
         },

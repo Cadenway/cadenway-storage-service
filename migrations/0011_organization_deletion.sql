@@ -9,6 +9,8 @@ ALTER TABLE "attachment_organization_tombstones" FORCE ROW LEVEL SECURITY;--> st
 CREATE TABLE "organization_deletion_cursors" (
 	"scope" text PRIMARY KEY NOT NULL,
 	"cursor" text,
+	"full_scan_started_at" timestamp (3) with time zone,
+	"last_full_scan_at" timestamp (3) with time zone,
 	"lease_id" uuid,
 	"leased_until" timestamp (3) with time zone,
 	CONSTRAINT "organization_deletion_cursors_scope_check" CHECK ("organization_deletion_cursors"."scope" = 'recovery'),

@@ -1,5 +1,6 @@
 import type { OrganizationErasureClaim } from '../../../../models/deletion/organization-erasure-claim.model.js';
 import type { OrganizationErasurePhase } from '../../../../models/deletion/organization-erasure-phase.model.js';
+import type { OrganizationDeletionClock } from '../../../../ports/outbound/runtime/deletion/organization-deletion-clock.port.js';
 import type { OrganizationErasureQueue } from '../../../../ports/outbound/persistence/deletion/organization-erasure-queue.port.js';
 import type { OrganizationDataEraser } from '../../../../ports/outbound/storage/deletion/organization-data-eraser.port.js';
 import type { EraseDeletedOrganizationsInput } from './erase-deleted-organizations.input.js';
@@ -13,11 +14,14 @@ const PHASES: readonly OrganizationErasurePhase[] = [
   'attachment-records',
 ];
 
-/** Organizations a run takes at most. */
-const ORGANIZATIONS_PER_RUN = 20;
+/** Turns a run takes at most; an organization can take several turns when no other one waits. */
+const TURNS_PER_RUN = 20;
 
-/** Steps one organization takes at most per run, so one large organization never holds the run. */
-const STEPS_PER_ORGANIZATION = 200;
+/** Steps of one turn, so one large organization never holds the others back. */
+const STEPS_PER_TURN = 20;
+
+/** Duration of one turn, in milliseconds; a step started before its end still completes. */
+const TURN_MS = 60_000;
 
 type Counts = { -readonly [Key in keyof EraseDeletedOrganizationsOutput]: number };
 
@@ -27,13 +31,18 @@ type Counts = { -readonly [Key in keyof EraseDeletedOrganizationsOutput]: number
  * step. A worker that stops leaves the organization to the next one once its lease ends, which
  * resumes the saved phase; each step is idempotent, so a step repeated erases nothing twice. A
  * failed step gives the organization back after a backoff and the run moves to the next one.
+ *
+ * Organizations take turns: a turn ends after `STEPS_PER_TURN` steps or `TURN_MS`, and the
+ * organization goes back behind every other due one, so a large organization never takes every
+ * slot of a run.
  */
 export class EraseDeletedOrganizations {
   // #region Constructor
-  /** Binds the lease queue and the erasers of the other modules. */
+  /** Binds the lease queue, the erasers of the other modules and the clock of the turns. */
   public constructor(
     private readonly queue: OrganizationErasureQueue,
     private readonly data: OrganizationDataEraser,
+    private readonly clock: OrganizationDeletionClock,
   ) {}
   // #endregion
 
@@ -43,7 +52,7 @@ export class EraseDeletedOrganizations {
     input: EraseDeletedOrganizationsInput,
   ): Promise<EraseDeletedOrganizationsOutput> {
     const counts: Counts = { steps: 0, erased: 0, failures: 0 };
-    for (let taken = 0; taken < ORGANIZATIONS_PER_RUN && !input.signal.aborted; taken += 1) {
+    for (let turn = 0; turn < TURNS_PER_RUN && !input.signal.aborted; turn += 1) {
       const claim = await this.queue.claimNext();
       if (claim === null) break;
       await this.eraseOne(claim, input, counts);
@@ -57,8 +66,13 @@ export class EraseDeletedOrganizations {
     counts: Counts,
   ): Promise<void> {
     let phase: OrganizationErasurePhase | null = claim.phase;
+    const turnEnds = this.clock.now().getTime() + TURN_MS;
     try {
-      for (let step = 0; phase !== null && step < STEPS_PER_ORGANIZATION; step += 1) {
+      for (
+        let step = 0;
+        phase !== null && step < STEPS_PER_TURN && this.clock.now().getTime() < turnEnds;
+        step += 1
+      ) {
         signal.throwIfAborted();
         const current: OrganizationErasurePhase = phase;
         const done: boolean = await inOrganization(claim.organizationId, (): Promise<boolean> =>

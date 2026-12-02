@@ -13,7 +13,9 @@ export interface OrganizationErasureQueue {
   /** Marks the erasure complete; `false` when the lease was lost. */
   finish(claim: OrganizationErasureClaim): Promise<boolean>;
 
-  /** Gives the organization back, at once or after a backoff when its step failed. */
+  /**
+   * Gives the organization back behind every other due one, after a backoff when its step failed.
+   */
   release(claim: OrganizationErasureClaim, backoff: boolean): Promise<void>;
   // #endregion
 }

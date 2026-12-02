@@ -80,15 +80,24 @@ organization: `attachment-objects`, `intake-objects`, `logos`, `attachment-recor
 it saves the phase to resume and extends the lease by compare-and-set; a write under a lost lease
 changes nothing and stops that organization. A worker that stops leaves the organization to the
 next one once its lease ends, which resumes the saved phase. A failed step gives the organization
-back after a one-minute backoff and the run goes on with the next one. A run takes at most 20
-organizations and 200 steps each, then `erased_at` marks the erasure complete.
+back after a one-minute backoff and the run goes on with the next one. Organizations take turns: a
+turn ends after 20 steps or 60 seconds (the step in progress completes), and the organization goes
+back behind every other due one (claims order by the end of the last turn, or by `erase_after`
+before the first), so a large organization never takes every slot; a run takes at most 20 turns.
+Each step of Attachments and Profile Media saves its own progress per object or reservation and
+stays well inside the lease. `erased_at` marks the erasure complete. The erasure reads only
+`organization_deletions`: a recorded deletion is erased, and an interrupted erasure resumed, whether
+or not the export of organization-service answers.
 
 `storage.recover-deleted-organizations` (every ten minutes in UTC, 300 s expiry, 240 s budget)
 leases the single recovery cursor, reads up to 20 pages of 100 tombstones after it, applies each as
 its `organization.deleted.v1` would be in the tenant context of its organization, and saves the
 cursor after each page. The page that answers `nextCursor: null` is read again by the next run, so a
-deletion committed later is found; a `400` on a saved cursor starts the scan over. Organization
-calls run outside any transaction.
+deletion committed later is found; a `400` on a saved cursor starts the scan over. Besides, once a
+day (`last_full_scan_at` older than 24 hours) the recovery reads the export again from the first
+page, over as many runs as it takes (`full_scan_started_at` marks the scan in progress), so a
+tombstone the cursor passed while it could not be applied is applied after all. Organization calls
+run outside any transaction.
 
 ## Decisions
 
@@ -96,7 +105,8 @@ calls run outside any transaction.
   both jobs; off, every replica removes both persisted schedules at start-up. On, it requires
   `ORGANIZATION_SERVICE_URL` and `STORAGE_SERVICE_INTERNAL_TOKEN_PRIVATE_JWK`, whose public key
   organization-service trusts for the issuer `storage-service`. cadenway-ops grants the durables
-  before it is turned on.
+  and `s3:GetBucketVersioning` before it is turned on. Without object storage, the erasure fails and
+  retries: the service has no mode that proves nothing was ever stored.
 - One module orchestrates and the owners erase: Attachments and Profile Media keep their fences and
   their erasure rules, and this module calls them through consumer-owned ports bound in composition.
 - The bucket is the progress of the object phases and the tables that of the row phases, so no

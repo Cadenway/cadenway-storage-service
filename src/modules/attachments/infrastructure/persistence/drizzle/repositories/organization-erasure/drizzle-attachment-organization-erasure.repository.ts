@@ -1,3 +1,8 @@
+import {
+  FILE_DELETED_V1,
+  FILE_UPLOADED_V1,
+  INTAKE_ATTACHMENT_VERIFIED_V1,
+} from '@cadenway/contracts/events/storage-service';
 import type {
   SystemTransactionRunner,
   TenantTransactionRunner,
@@ -22,6 +27,13 @@ import { intakeAttachmentUploadClaims } from '../../schemas/attachment/intake-at
 import { intakeAttachments } from '../../schemas/attachment/intake-attachments.schema.js';
 import { storageByteEntitlements } from '../../schemas/attachment/storage-byte-entitlements.schema.js';
 import { storageEntitlementReconciliationCursors } from '../../schemas/attachment/storage-entitlement-reconciliation-cursors.schema.js';
+
+/** Facts the module appends to the outbox of the kit (`outbox_events`, Platform's migration). */
+const ATTACHMENT_FACTS: readonly string[] = [
+  FILE_UPLOADED_V1,
+  FILE_DELETED_V1,
+  INTAKE_ATTACHMENT_VERIFIED_V1,
+];
 
 /** Tables erased in order, the children of a foreign key before their parent. */
 const ERASED_TABLES: readonly PgTable[] = [
@@ -80,24 +92,38 @@ export class DrizzleAttachmentOrganizationErasure implements AttachmentOrganizat
           order by publication_id, id
           limit ${limit}`);
         const rows = reservations.rows;
-        if (rows.length === 0) return { attachments: [], objectKeys: [] };
+        if (rows.length === 0) return { reservations: [] };
         const identities = rows.map((row) => ({
           organizationId: id,
           publicationId: row.publicationId,
           attachmentId: row.attachmentId,
         }));
-        const candidates = await scope.db.execute<{ objectKey: string }>(sql`
-          select object_key as "objectKey" from ${intakeAttachmentCandidates}
+        const candidates = await scope.db.execute<{
+          publicationId: string;
+          attachmentId: string;
+          objectKey: string;
+        }>(sql`
+          select publication_id::text as "publicationId", attachment_id::text as "attachmentId",
+            object_key as "objectKey"
+          from ${intakeAttachmentCandidates}
           where organization_id = ${id}::uuid and object_key like 'intake/%'
             and (publication_id, attachment_id) in (${this.identityList(identities)})`);
-        const objectKeys = new Set<string>();
-        for (const row of rows) {
-          if (row.stagingObjectKey?.startsWith('intake/') === true) {
-            objectKeys.add(row.stagingObjectKey);
-          }
-        }
-        for (const row of candidates.rows) objectKeys.add(row.objectKey);
-        return { attachments: identities, objectKeys: [...objectKeys] };
+        return {
+          reservations: identities.map((attachment, index) => {
+            const objectKeys = new Set<string>();
+            const staging = rows[index]?.stagingObjectKey;
+            if (staging?.startsWith('intake/') === true) objectKeys.add(staging);
+            for (const candidate of candidates.rows) {
+              if (
+                candidate.publicationId === attachment.publicationId &&
+                candidate.attachmentId === attachment.attachmentId
+              ) {
+                objectKeys.add(candidate.objectKey);
+              }
+            }
+            return { attachment, objectKeys: [...objectKeys] };
+          }),
+        };
       },
       { readOnly: true },
     );
@@ -125,11 +151,27 @@ export class DrizzleAttachmentOrganizationErasure implements AttachmentOrganizat
     });
   }
 
-  /** Deletes a bounded page of the first table of the organization that still has rows. */
+  /**
+   * Deletes a bounded page of the first table of the organization that still has rows, then of the
+   * attachment facts of the outbox the relay will never send again (`sent` or `failed`); a
+   * `pending` or `leased` fact stays for the relay, which purges it once sent.
+   */
   public deleteRecords(organizationId: string, limit: number): Promise<number> {
     const id = organizationId.toLowerCase();
     return this.tenant.run(async (scope) => {
       this.requireTenant(scope, id);
+      const facts = sql.join(
+        ATTACHMENT_FACTS.map((name) => sql`${name}`),
+        sql`, `,
+      );
+      const relayed = await scope.db.execute(sql`
+        delete from outbox_events where ctid = any(array(
+          select ctid from outbox_events
+          where organization_id = ${id}::uuid and status in ('sent', 'failed')
+            and event_name in (${facts})
+          limit ${limit}
+        ))`);
+      if ((relayed.rowCount ?? 0) > 0) return relayed.rowCount ?? 0;
       for (const table of ERASED_TABLES) {
         const result = await scope.db.execute(sql`
           delete from ${table} where ctid = any(array(

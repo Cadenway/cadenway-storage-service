@@ -20,11 +20,13 @@ import { fileTypeFromBuffer } from 'file-type';
 import { addAbortSignal, Readable } from 'node:stream';
 
 import {
+  eraseS3KeyPermanently,
   eraseS3ObjectVersions,
   eraseS3PrefixPage,
   hasS3ObjectHistory,
   immutableS3VersionId,
   restoreProofKey,
+  S3BucketVersioning,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { AttachmentObjectPage } from '../../../application/models/attachment/attachment-object-page.model.js';
@@ -243,6 +245,9 @@ export class S3AttachmentObjectStore
   /** Client configured for the browser's signed endpoint. */
   private readonly browser: S3Client;
 
+  /** Versioning state of the bucket, which decides how a permanent erasure removes history. */
+  private readonly versioning: S3BucketVersioning;
+
   /** Enables the local one-shot transfer admission policy. */
   public get oneShotUploads(): boolean {
     return this.transferTickets !== undefined;
@@ -267,6 +272,7 @@ export class S3AttachmentObjectStore
     };
     this.storage = new S3Client(options);
     this.browser = new S3Client({ ...options, endpoint: publicEndpoint });
+    this.versioning = new S3BucketVersioning(this.storage, bucket);
   }
   // #endregion
 
@@ -659,7 +665,12 @@ export class S3AttachmentObjectStore
     }
   }
 
-  /** Erases a page under the organization prefix and its restore proofs, keeping keys untraced. */
+  /**
+   * Erases a page under the organization prefix and its restore proofs for good, keeping keys
+   * untraced: every version and delete marker whenever the bucket's versioning is enabled or
+   * suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says. A versioning state that cannot be read
+   * fails the page.
+   */
   public async eraseOrganizationObjects(
     organizationId: string,
     signal: AbortSignal,
@@ -669,18 +680,19 @@ export class S3AttachmentObjectStore
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(STORAGE_DEADLINE_MS)]);
       return await context.with(suppressTracing(context.active()), async () => {
+        const versioned = await this.versioning.versioned(deadline);
         const objects = await eraseS3PrefixPage(
           this.storage,
           this.bucket,
           prefix,
-          this.eraseTransientVersions,
+          versioned,
           deadline,
         );
         const proofs = await eraseS3PrefixPage(
           this.storage,
           this.bucket,
           restoreProofKey(prefix),
-          this.eraseTransientVersions,
+          versioned,
           deadline,
         );
         return objects && proofs;
@@ -691,15 +703,25 @@ export class S3AttachmentObjectStore
     }
   }
 
-  /** Erases an opaque Intake key of a deleted organization as a transient object. */
+  /** Erases an opaque Intake key of a deleted organization for good, with the same rule. */
   public async eraseIntakeObjectHistory(
     organizationId: string,
     objectKey: string,
     signal: AbortSignal,
   ): Promise<void> {
-    signal.throwIfAborted();
+    checkedOrganization(organizationId);
     requireIntakeStagingKey(objectKey);
-    await this.deleteIntakeObject({ organizationId, objectKey, retention: 'transient' });
+    signal.throwIfAborted();
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(STORAGE_DEADLINE_MS)]);
+      await context.with(suppressTracing(context.active()), async () => {
+        const versioned = await this.versioning.versioned(deadline);
+        await eraseS3KeyPermanently(this.storage, this.bucket, objectKey, versioned, deadline);
+      });
+    } catch {
+      signal.throwIfAborted();
+      throw new AttachmentObjectStorageError();
+    }
   }
 
   /** Closes both SDK clients during application shutdown. */

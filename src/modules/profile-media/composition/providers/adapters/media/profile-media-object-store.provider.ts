@@ -35,8 +35,8 @@ export const profileMediaObjectStoreProvider: FactoryProvider<ObjectStore> = {
         readCandidate: objectStoreUnavailable,
         erase: objectStoreUnavailable,
         listProfileMediaObjects: objectStoreUnavailable,
-        // Without object storage no logo was ever stored: an erasure has no object to remove.
-        eraseLogoObject: () => Promise.resolve(),
+        // Storage may only be unavailable to this deployment: an erasure fails and retries.
+        eraseLogoObject: objectStoreUnavailable,
       };
     }
     return new S3ProfileMediaObjects(

@@ -9,6 +9,7 @@ import { EraseDeletedOrganizations } from './erase-deleted-organizations.use-cas
 const atelierNord = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
 const studioPivot = '019a5f40-2b6d-7e1a-8c3f-5d7e9a1b3c50';
 const inOrganization = <T>(_organizationId: string, work: () => Promise<T>): Promise<T> => work();
+const clock = { now: () => new Date('2027-01-01T10:15:00Z') };
 
 function queue(claims: readonly OrganizationErasureClaim[]) {
   const pending = [...claims];
@@ -46,7 +47,7 @@ describe('EraseDeletedOrganizations', () => {
       return Promise.resolve(false);
     });
 
-    const counts = await new EraseDeletedOrganizations(port, { erase }).execute({
+    const counts = await new EraseDeletedOrganizations(port, { erase }, clock).execute({
       signal: new AbortController().signal,
       inOrganization,
     });
@@ -67,7 +68,7 @@ describe('EraseDeletedOrganizations', () => {
     const { port } = queue([{ organizationId: atelierNord, leaseId: 'lease-2', phase: 'logos' }]);
     const erase = vi.fn<OrganizationDataEraser['erase']>(() => Promise.resolve(true));
 
-    await new EraseDeletedOrganizations(port, { erase }).execute({
+    await new EraseDeletedOrganizations(port, { erase }, clock).execute({
       signal: new AbortController().signal,
       inOrganization,
     });
@@ -82,7 +83,7 @@ describe('EraseDeletedOrganizations', () => {
     port.advance.mockResolvedValueOnce(false);
     const erase = vi.fn(() => Promise.resolve(false));
 
-    const counts = await new EraseDeletedOrganizations(port, { erase }).execute({
+    const counts = await new EraseDeletedOrganizations(port, { erase }, clock).execute({
       signal: new AbortController().signal,
       inOrganization,
     });
@@ -104,12 +105,64 @@ describe('EraseDeletedOrganizations', () => {
         : Promise.resolve(true),
     );
 
-    const counts = await new EraseDeletedOrganizations(port, { erase }).execute({
+    const counts = await new EraseDeletedOrganizations(port, { erase }, clock).execute({
       signal: new AbortController().signal,
       inOrganization,
     });
 
     expect(counts).toEqual({ steps: 1, erased: 1, failures: 1 });
     expect(port.release).toHaveBeenCalledWith(failed, true);
+  });
+
+  it('gives a large organization back after its turn so the others get theirs', async () => {
+    const pending: OrganizationErasureClaim[] = [
+      { organizationId: atelierNord, leaseId: 'lease-6', phase: 'attachment-objects' },
+      { organizationId: studioPivot, leaseId: 'lease-7', phase: 'attachment-records' },
+    ];
+    const port = {
+      claimNext: vi.fn(() => Promise.resolve(pending.shift() ?? null)),
+      advance: vi.fn(() => Promise.resolve(true)),
+      finish: vi.fn(() => Promise.resolve(true)),
+      release: vi.fn<OrganizationErasureQueue['release']>(() => Promise.resolve()),
+    };
+    // Atelier Nord always has more objects to erase.
+    const erase = vi.fn((organizationId: string) =>
+      Promise.resolve(organizationId !== atelierNord),
+    );
+
+    const counts = await new EraseDeletedOrganizations(port, { erase }, clock).execute({
+      signal: new AbortController().signal,
+      inOrganization,
+    });
+
+    expect(erase.mock.calls.filter(([id]) => id === atelierNord)).toHaveLength(20);
+    expect(erase.mock.calls.filter(([id]) => id === studioPivot)).toHaveLength(1);
+    expect(port.release).toHaveBeenCalledWith(
+      expect.objectContaining({ leaseId: 'lease-6' }),
+      false,
+    );
+    expect(counts).toEqual({ steps: 21, erased: 1, failures: 0 });
+  });
+
+  it('ends a turn once its time is up, after the step in progress', async () => {
+    const { port } = queue([
+      { organizationId: atelierNord, leaseId: 'lease-8', phase: 'attachment-objects' },
+    ]);
+    let now = Date.parse('2027-01-01T10:15:00Z');
+    const erase = vi.fn(() => {
+      now += 45_000;
+      return Promise.resolve(false);
+    });
+
+    await new EraseDeletedOrganizations(port, { erase }, { now: () => new Date(now) }).execute({
+      signal: new AbortController().signal,
+      inOrganization,
+    });
+
+    expect(erase).toHaveBeenCalledTimes(2);
+    expect(port.release).toHaveBeenCalledWith(
+      expect.objectContaining({ leaseId: 'lease-8' }),
+      false,
+    );
   });
 });

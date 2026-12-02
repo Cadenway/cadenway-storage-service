@@ -37,9 +37,10 @@ describe('EraseOrganizationLogo', () => {
     await expect(erase.execute({ organizationId: atelierNord, signal })).rejects.toThrow('fenced');
   });
 
-  it('erases each object before its ledger row, then the reservations', async () => {
+  it('erases each object before its own ledger row, then the reservations', async () => {
     const { order, store, objects, erase } = fixture();
-    store.listObjects.mockResolvedValueOnce([derivative]).mockResolvedValue([]);
+    const staging = { uploadId: derivative.uploadId, objectId: derivative.uploadId };
+    store.listObjects.mockResolvedValueOnce([staging, derivative]).mockResolvedValue([]);
     store.deleteReservations.mockResolvedValueOnce(2).mockResolvedValueOnce(0);
 
     await expect(erase.execute({ organizationId: atelierNord, signal })).resolves.toEqual({
@@ -51,7 +52,9 @@ describe('EraseOrganizationLogo', () => {
     await expect(erase.execute({ organizationId: atelierNord, signal })).resolves.toEqual({
       done: true,
     });
-    expect(order).toEqual(['erase-object', 'delete-ledger']);
+    // Each ledger row is deleted as soon as its own object is erased.
+    expect(order).toEqual(['erase-object', 'delete-ledger', 'erase-object', 'delete-ledger']);
+    expect(store.deleteObjects).toHaveBeenNthCalledWith(2, atelierNord, [derivative]);
     expect(objects.eraseLogoObject).toHaveBeenCalledWith(atelierNord, derivative, signal);
   });
 });

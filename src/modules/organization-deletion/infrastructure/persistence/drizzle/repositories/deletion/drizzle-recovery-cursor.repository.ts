@@ -1,5 +1,6 @@
 import type { SystemTransactionRunner } from '@cadenway/nest-common/database';
 import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 
 import type { RecoveryLease } from '../../../../../application/models/deletion/recovery-lease.model.js';
 import type { RecoveryCursor } from '../../../../../application/ports/outbound/persistence/deletion/recovery-cursor.port.js';
@@ -33,27 +34,39 @@ export class DrizzleRecoveryCursor implements RecoveryCursor {
           set: lease,
           setWhere: or(isNull(table.leasedUntil), lte(table.leasedUntil, sql`clock_timestamp()`)),
         })
-        .returning({ id: table.leaseId, cursor: table.cursor });
-      return row?.id ? { id: row.id, cursor: row.cursor } : null;
+        .returning({
+          id: table.leaseId,
+          cursor: table.cursor,
+          fullScanStartedAt: table.fullScanStartedAt,
+          lastFullScanAt: table.lastFullScanAt,
+        });
+      return row?.id
+        ? {
+            id: row.id,
+            cursor: row.cursor,
+            fullScanStartedAt: row.fullScanStartedAt,
+            lastFullScanAt: row.lastFullScanAt,
+          }
+        : null;
     });
   }
 
   /** Saves the position while the lease is live. */
   public save(leaseId: string, cursor: string | null): Promise<boolean> {
-    return this.system.run(async ({ db }) => {
-      const table = organizationDeletionCursors;
-      const saved = await db
-        .update(table)
-        .set({ cursor, leasedUntil: sql`clock_timestamp() + ${LEASE}` })
-        .where(
-          and(
-            eq(table.scope, 'recovery'),
-            eq(table.leaseId, leaseId),
-            gt(table.leasedUntil, sql`clock_timestamp()`),
-          ),
-        )
-        .returning({ scope: table.scope });
-      return saved.length === 1;
+    return this.write(leaseId, { cursor });
+  }
+
+  /** Moves back to the first page and records the start of the full scan. */
+  public startFullScan(leaseId: string, startedAt: Date): Promise<boolean> {
+    return this.write(leaseId, { cursor: null, fullScanStartedAt: startedAt });
+  }
+
+  /** Records the full scan in progress as the last completed one. */
+  public completeFullScan(leaseId: string): Promise<boolean> {
+    const table = organizationDeletionCursors;
+    return this.write(leaseId, {
+      lastFullScanAt: sql`${table.fullScanStartedAt}`,
+      fullScanStartedAt: null,
     });
   }
 
@@ -65,6 +78,27 @@ export class DrizzleRecoveryCursor implements RecoveryCursor {
         .update(table)
         .set({ leaseId: null, leasedUntil: null })
         .where(and(eq(table.scope, 'recovery'), eq(table.leaseId, leaseId)));
+    });
+  }
+
+  private write(
+    leaseId: string,
+    values: PgUpdateSetSource<typeof organizationDeletionCursors>,
+  ): Promise<boolean> {
+    return this.system.run(async ({ db }) => {
+      const table = organizationDeletionCursors;
+      const saved = await db
+        .update(table)
+        .set({ ...values, leasedUntil: sql`clock_timestamp() + ${LEASE}` })
+        .where(
+          and(
+            eq(table.scope, 'recovery'),
+            eq(table.leaseId, leaseId),
+            gt(table.leasedUntil, sql`clock_timestamp()`),
+          ),
+        )
+        .returning({ scope: table.scope });
+      return saved.length === 1;
     });
   }
   // #endregion

@@ -65,11 +65,13 @@ Organization deletion calls `FenceOrganizationLogo` in the transaction that reco
 deleted account, its current logo is retired and its reservations are scheduled for cleanup. A
 later `organization.logo-changed.v1` or `organization.logo-upload-abandoned.v1` of a fenced logo
 owner is acknowledged without effect, and transfers and preparations already refuse it.
-`EraseOrganizationLogo` then erases, 100 ledger objects at a time, every staging and candidate object
-of the organization's logo uploads, the derivative in use included, with its restore proof, every
-version when `S3_ERASE_TRANSIENT_VERSIONS` is on and the current object otherwise, whatever its
-retention; it deletes each ledger row after its object, then the receipts and uploads. The owner
-row stays as the fence.
+`EraseOrganizationLogo` then erases, 10 ledger objects per step, every staging and candidate object
+of the organization's logo uploads, the derivative in use included, with its restore proof,
+whatever its retention: every version and delete marker whenever the bucket's versioning is enabled
+or suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says, the current object otherwise. It deletes
+each ledger row as soon as its object is erased, then the receipts and uploads. A versioning state
+that cannot be read, or object storage that is not configured, fails the step. The owner row stays
+as the fence.
 
 The five retained durables are `storage-service__apply-avatar-change`,
 `storage-service__abandon-avatar-upload`, `storage-service__delete-avatar-owner`,

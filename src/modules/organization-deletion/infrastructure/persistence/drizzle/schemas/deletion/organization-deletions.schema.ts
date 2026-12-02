@@ -65,7 +65,8 @@ export const organizationDeletions = pgTable(
 
 /**
  * Position of the recovery of missed deletions in organization-service's export of the deleted
- * organizations, one row, and the exclusive lease of the worker running it. Read and written in
+ * organizations, one row, the full scan in progress and the last completed one, and the exclusive
+ * lease of the worker running it. Read and written in
  * system transactions only.
  */
 export const organizationDeletionCursors = pgTable(
@@ -73,6 +74,8 @@ export const organizationDeletionCursors = pgTable(
   {
     scope: text('scope').primaryKey(),
     cursor: text('cursor'),
+    fullScanStartedAt: instant('full_scan_started_at'),
+    lastFullScanAt: instant('last_full_scan_at'),
     leaseId: uuid('lease_id'),
     leasedUntil: instant('leased_until'),
   },

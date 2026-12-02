@@ -16,10 +16,12 @@ import { suppressTracing } from '@opentelemetry/core';
 import { addAbortSignal, Readable } from 'node:stream';
 
 import {
+  eraseS3KeyPermanently,
   eraseS3ObjectVersions,
   hasS3ObjectHistory,
   immutableS3VersionId,
   restoreProofKey,
+  S3BucketVersioning,
 } from '../../../../../infrastructure/object-storage/s3-object-versions.js';
 import type { UploadTransferTicket } from '../../../../../infrastructure/object-storage/upload-transfer-ticket.js';
 import type { ProfileMediaCapability } from '../../../application/models/media/profile-media-capability.model.js';
@@ -214,6 +216,9 @@ export class S3ProfileMediaObjects
 
   /** Browser endpoint used only for staged multipart policies. */
   private readonly browser: S3Client;
+
+  /** Versioning state of the bucket, which decides how a permanent erasure removes history. */
+  private readonly versioning: S3BucketVersioning;
   // #endregion
 
   // #region Constructor
@@ -236,6 +241,7 @@ export class S3ProfileMediaObjects
     };
     this.storage = new S3Client(options);
     this.browser = new S3Client({ ...options, endpoint: publicEndpoint });
+    this.versioning = new S3BucketVersioning(this.storage, bucket);
   }
   // #endregion
 
@@ -452,7 +458,12 @@ export class S3ProfileMediaObjects
     }
   }
 
-  /** Erases a logo object of a deleted organization and its proof, whatever their retention. */
+  /**
+   * Erases a logo object of a deleted organization and its proof for good, whatever their
+   * retention: every version and delete marker whenever the bucket's versioning is enabled or
+   * suspended, whatever `S3_ERASE_TRANSIENT_VERSIONS` says. A versioning state that cannot be read
+   * fails the erasure.
+   */
   public async eraseLogoObject(
     organizationId: string,
     object: ProfileMediaLedgerObject,
@@ -466,18 +477,9 @@ export class S3ProfileMediaObjects
     const budget = deadline(signal);
     try {
       await privateRequest(async () => {
+        const versioned = await this.versioning.versioned(budget);
         for (const erased of [key, restoreProofKey(key)]) {
-          if (this.eraseTransientVersions) {
-            await eraseS3ObjectVersions(this.storage, this.bucket, erased, budget);
-          } else {
-            await this.storage
-              .send(new DeleteObjectCommand({ Bucket: this.bucket, Key: erased }), {
-                abortSignal: budget,
-              })
-              .catch((error: unknown) => {
-                if (!missing(error)) throw error;
-              });
-          }
+          await eraseS3KeyPermanently(this.storage, this.bucket, erased, versioned, budget);
         }
       });
       signal.throwIfAborted();

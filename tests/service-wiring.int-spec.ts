@@ -3383,6 +3383,21 @@ describe('storage-service wiring', () => {
     await seed(keptId, `intake/${randomUUID()}`, randomUUID());
     const seeded = Object.fromEntries(erasedTables.map((table) => [table, 1]));
     expect(await counts(deletedId)).toEqual(seeded);
+    // A relayed fact is never sent again; a pending one stays for the relay (not due in this run).
+    const [relayedFact, pendingFact] = [randomUUID(), randomUUID()];
+    const outbox = (statement: string, values: readonly unknown[]) =>
+      runWithOrganizationContext(memberOf(deletedId), () =>
+        tenant.run((tx) => tx.client.query(statement, [...values])),
+      );
+    await outbox(
+      `insert into outbox_events
+        (id, event_name, subject, stream, organization_id, payload, status, sent_at, next_attempt_at)
+        values ($1, 'file.uploaded.v1', 'evt.file.uploaded.v1', 'EVENTS', $3, '{}', 'sent', now(),
+                now()),
+               ($2, 'file.deleted.v1', 'evt.file.deleted.v1', 'EVENTS', $3, '{}', 'pending', null,
+                now() + interval '1 day')`,
+      [relayedFact, pendingFact, deletedId],
+    );
 
     const apply = service().get(ApplyOrganizationDeletion);
     const deletedAt = new Date('2027-01-01T10:00:05Z');
@@ -3436,14 +3451,18 @@ describe('storage-service wiring', () => {
       logos: null,
       'attachment-records': 'records',
     };
-    const eraser = new EraseDeletedOrganizations(erasure, {
-      async erase(organizationId, phase, signal) {
-        const step = phases[phase];
-        return step === null
-          ? (await logos.execute({ organizationId, signal })).done
-          : (await attachments.execute({ organizationId, phase: step, signal })).done;
+    const eraser = new EraseDeletedOrganizations(
+      erasure,
+      {
+        async erase(organizationId, phase, signal) {
+          const step = phases[phase];
+          return step === null
+            ? (await logos.execute({ organizationId, signal })).done
+            : (await attachments.execute({ organizationId, phase: step, signal })).done;
+        },
       },
-    });
+      { now: () => new Date() },
+    );
     const run = () => eraser.execute({ signal: new AbortController().signal, inOrganization });
     const progress = async (): Promise<readonly unknown[]> =>
       (
@@ -3470,6 +3489,12 @@ describe('storage-service wiring', () => {
       Object.fromEntries(erasedTables.map((table) => [table, 0])),
     );
     expect(await counts(keptId)).toEqual(seeded);
+    const facts = await outbox(
+      'select id::text as id from outbox_events where organization_id = $1 order by id',
+      [deletedId],
+    );
+    expect(facts.rows).toEqual([{ id: pendingFact }]);
+    await outbox('delete from outbox_events where id = $1', [pendingFact]);
     const fences = await runWithOrganizationContext(memberOf(deletedId), () =>
       tenant.run(async (tx) => ({
         attachments: (
@@ -3589,9 +3614,13 @@ describe('storage-service wiring', () => {
       '/internal/v1/deleted-organizations?limit=100',
     ]);
     const cursor = await system.run(({ db }) =>
-      db.execute(sql`select cursor, lease_id from organization_deletion_cursors`),
+      db.execute(sql`
+        select cursor, lease_id, full_scan_started_at is null as idle,
+          last_full_scan_at is not null as scanned
+        from organization_deletion_cursors`),
     );
-    expect(cursor.rows).toEqual([{ cursor: null, lease_id: null }]);
+    // The first run and the restart were full scans from the first page, both completed.
+    expect(cursor.rows).toEqual([{ cursor: null, lease_id: null, idle: true, scanned: true }]);
   }, 60_000);
 
   it('runs against a broker that enforces the permissions of cadenway-ops', () => {

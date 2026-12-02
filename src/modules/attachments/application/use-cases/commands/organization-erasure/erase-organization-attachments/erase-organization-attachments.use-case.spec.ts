@@ -10,6 +10,7 @@ const reservation = {
   publicationId: '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b40',
   attachmentId: '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b41',
 };
+const second = { ...reservation, attachmentId: '019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b42' };
 
 function fixture(fenced = true) {
   const order: string[] = [];
@@ -62,10 +63,15 @@ describe('EraseOrganizationAttachments', () => {
     const { order, store, erase } = fixture();
     store.listIntakeBatch
       .mockResolvedValueOnce({
-        attachments: [reservation],
-        objectKeys: ['intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b04'],
+        reservations: [
+          {
+            attachment: reservation,
+            objectKeys: ['intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b04'],
+          },
+          { attachment: second, objectKeys: ['intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b05'] },
+        ],
       })
-      .mockResolvedValueOnce({ attachments: [], objectKeys: [] });
+      .mockResolvedValueOnce({ reservations: [] });
 
     await expect(
       erase.execute({ organizationId: atelierNord, phase: 'intake-objects', signal }),
@@ -73,8 +79,15 @@ describe('EraseOrganizationAttachments', () => {
     await expect(
       erase.execute({ organizationId: atelierNord, phase: 'intake-objects', signal }),
     ).resolves.toEqual({ done: true });
-    expect(order).toEqual(['intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b04', 'delete-reservations']);
-    expect(store.deleteIntakeAttachments).toHaveBeenCalledWith(atelierNord, [reservation]);
+    // Each reservation is deleted as soon as its own keys are erased.
+    expect(order).toEqual([
+      'intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b04',
+      'delete-reservations',
+      'intake/019a7003-4d5e-7f6a-8b9c-0d1e2f3a4b05',
+      'delete-reservations',
+    ]);
+    expect(store.deleteIntakeAttachments).toHaveBeenNthCalledWith(1, atelierNord, [reservation]);
+    expect(store.deleteIntakeAttachments).toHaveBeenNthCalledWith(2, atelierNord, [second]);
   });
 
   it('deletes rows page by page and forgets the reconciliation retry at the end', async () => {

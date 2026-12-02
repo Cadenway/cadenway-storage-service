@@ -207,15 +207,21 @@ a late `task.purged.v1`, Intake decision or `subscription.changed.v1` is acknowl
 effect. The cleanup discoveries and the entitlement reconciliation skip a fenced organization.
 
 `EraseOrganizationAttachments` then erases the organization in bounded, idempotent steps, each
-reading what is left as its progress: `objects` erases a page under `org/<organizationId>/` and its
-restore proofs under `attachment-restore-pins/org/<organizationId>/`, every version and delete
-marker when `S3_ERASE_TRANSIENT_VERSIONS` is on, the current objects otherwise (complete on a bucket
-without versioning); `intake-objects` erases, as transient objects, the opaque `intake/` keys of 50
-reservations (staging key and `intake/` candidates), then deletes those reservations with their
-candidates and claims; `records` deletes 500 rows at a time of the upload claims, candidates,
-attachments, task tombstones, Intake claims, candidates and reservations, and byte entitlement of
-the organization, then removes it from the retries of the entitlement reconciliation. No fact is
-emitted per erased item. Erasure refuses an organization without the fence.
+reading what is left as its progress. A permanent erasure removes every version and delete marker
+whenever the bucket's versioning is `Enabled` or `Suspended` (`GetBucketVersioning`, read again
+every five minutes), whatever `S3_ERASE_TRANSIENT_VERSIONS` says, which governs transient cleanup
+only; a bucket that never had versioning loses its current objects. A versioning state that cannot
+be read, or object storage that is not configured, fails the step, which retries after a backoff.
+`objects` erases a page under `org/<organizationId>/` and its restore proofs under
+`attachment-restore-pins/org/<organizationId>/`; `intake-objects` erases the opaque `intake/` keys
+(staging key and `intake/` candidates) of 5 reservations, deleting each reservation with its
+candidates and claims as soon as its keys are erased; `records` deletes 500 rows at a time of the
+attachment facts of the outbox the relay will never send again (`sent` or `failed`; a `pending` or
+`leased` one stays for the relay), then of the upload claims, candidates, attachments, task
+tombstones, Intake claims, candidates and reservations, and byte entitlement of the organization,
+then removes it from the retries of the entitlement reconciliation. A step stays well inside the
+five-minute lease its caller extends between steps. No fact is emitted per erased item. Erasure
+refuses an organization without the fence. The storage principal needs `s3:GetBucketVersioning`.
 
 ## Invariants
 

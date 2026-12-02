@@ -3,10 +3,13 @@ import type { IntakeAttachmentIdentity } from '../intake-attachment/intake-attac
 /** One bounded page of the Intake reservations of a deleted organization and their opaque keys. */
 export interface IntakeErasureBatch {
   // #region Properties
-  /** Reservations erased together once their keys are gone. */
-  readonly attachments: readonly IntakeAttachmentIdentity[];
-
-  /** Opaque `intake/` staging keys of those reservations, outside the organization prefix. */
-  readonly objectKeys: readonly string[];
+  /**
+   * Each reservation with the opaque `intake/` keys of its staging object and candidates, outside
+   * the organization prefix; a reservation is deleted once its keys are erased.
+   */
+  readonly reservations: readonly {
+    readonly attachment: IntakeAttachmentIdentity;
+    readonly objectKeys: readonly string[];
+  }[];
   // #endregion
 }

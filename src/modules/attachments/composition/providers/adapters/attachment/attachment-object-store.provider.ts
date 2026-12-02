@@ -44,9 +44,9 @@ export const attachmentObjectStoreProvider: FactoryProvider<ObjectStorage> = {
         copyAndVerifyIntake: rejectTransfer,
         deleteIntakeObject: rejectTransfer,
         listIntakeObjects: rejectTransfer,
-        // Without object storage nothing was ever stored: an erasure has no object to remove.
-        eraseOrganizationObjects: () => Promise.resolve(true),
-        eraseIntakeObjectHistory: () => Promise.resolve(),
+        // Storage may only be unavailable to this deployment: an erasure fails and retries.
+        eraseOrganizationObjects: rejectTransfer,
+        eraseIntakeObjectHistory: rejectTransfer,
       };
     }
 

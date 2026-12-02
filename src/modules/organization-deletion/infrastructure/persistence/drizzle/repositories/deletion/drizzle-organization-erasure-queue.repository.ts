@@ -23,7 +23,10 @@ export class DrizzleOrganizationErasureQueue implements OrganizationErasureQueue
   // #endregion
 
   // #region Methods
-  /** Leases the earliest due organization that no live lease or backoff holds. */
+  /**
+   * Leases the due organization that waited longest and that no live lease or backoff holds: an
+   * organization given back at the end of its turn waits behind every other due one.
+   */
   public claimNext(): Promise<OrganizationErasureClaim | null> {
     return this.system.run(async ({ db }) => {
       const result = await db.execute<{
@@ -37,7 +40,7 @@ export class DrizzleOrganizationErasureQueue implements OrganizationErasureQueue
           select organization_id from ${organizationDeletions}
           where status = 'deleted' and erased_at is null and erase_after <= clock_timestamp()
             and (leased_until is null or leased_until <= clock_timestamp())
-          order by erase_after, organization_id
+          order by coalesce(leased_until, erase_after), organization_id
           limit 1
           for update skip locked
         )
@@ -66,13 +69,13 @@ export class DrizzleOrganizationErasureQueue implements OrganizationErasureQueue
     );
   }
 
-  /** Ends the lease, keeping the organization away for a backoff after a failure. */
+  /** Ends the lease, sending the organization behind the others, after a backoff on failure. */
   public async release(claim: OrganizationErasureClaim, backoff: boolean): Promise<void> {
     await this.system.run(async ({ db }) => {
       await db.execute(sql`
         update ${organizationDeletions}
         set lease_id = null,
-          leased_until = ${backoff ? sql`clock_timestamp() + ${BACKOFF}` : sql`null`}
+          leased_until = clock_timestamp() + ${backoff ? BACKOFF : sql.raw(`interval '0 seconds'`)}
         where organization_id = ${claim.organizationId}::uuid and lease_id = ${claim.leaseId}::uuid`);
     });
   }

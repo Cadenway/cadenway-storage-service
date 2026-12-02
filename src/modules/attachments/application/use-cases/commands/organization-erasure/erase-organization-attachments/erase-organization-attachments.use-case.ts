@@ -3,8 +3,11 @@ import type { AttachmentOrganizationErasure } from '../../../../ports/outbound/p
 import type { EraseOrganizationAttachmentsInput } from './erase-organization-attachments.input.js';
 import type { EraseOrganizationAttachmentsOutput } from './erase-organization-attachments.output.js';
 
-/** Intake reservations whose keys are erased per step. */
-const INTAKE_BATCH = 50;
+/**
+ * Intake reservations whose keys are erased per step. A key is erased within ten seconds, so a step
+ * stays well inside the five-minute lease the caller extends between steps.
+ */
+const INTAKE_BATCH = 5;
 
 /** Rows deleted per step. */
 const RECORD_BATCH = 500;
@@ -38,13 +41,16 @@ export class EraseOrganizationAttachments {
       case 'objects':
         return { done: await this.objects.eraseOrganizationObjects(organizationId, signal) };
       case 'intake-objects': {
-        const batch = await this.store.listIntakeBatch(organizationId, INTAKE_BATCH);
-        if (batch.attachments.length === 0) return { done: true };
-        for (const objectKey of batch.objectKeys) {
-          signal.throwIfAborted();
-          await this.objects.eraseIntakeObjectHistory(organizationId, objectKey, signal);
+        const { reservations } = await this.store.listIntakeBatch(organizationId, INTAKE_BATCH);
+        if (reservations.length === 0) return { done: true };
+        for (const { attachment, objectKeys } of reservations) {
+          for (const objectKey of objectKeys) {
+            signal.throwIfAborted();
+            await this.objects.eraseIntakeObjectHistory(organizationId, objectKey, signal);
+          }
+          // Saved per reservation, so a lost lease or a failure repeats one reservation at most.
+          await this.store.deleteIntakeAttachments(organizationId, [attachment]);
         }
-        await this.store.deleteIntakeAttachments(organizationId, batch.attachments);
         return { done: false };
       }
       case 'records': {
