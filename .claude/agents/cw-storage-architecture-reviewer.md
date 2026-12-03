@@ -4,6 +4,7 @@ description: "Use to review a change in cadenway-storage-service for layering (p
 tools: Skill, Read, Grep, Glob, Bash
 model: opus
 effort: xhigh
+color: yellow
 ---
 
 ## Assignment and execution boundaries

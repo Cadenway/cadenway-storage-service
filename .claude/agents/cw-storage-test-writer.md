@@ -4,6 +4,7 @@ description: "Use to write tests for cadenway-storage-service: unit tests for th
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: high
+color: green
 ---
 
 ## Assignment and execution boundaries
