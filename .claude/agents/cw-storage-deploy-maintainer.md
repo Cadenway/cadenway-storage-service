@@ -4,6 +4,7 @@ description: "Use to change how cadenway-storage-service runs: Dockerfile, deplo
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: medium
+color: orange
 ---
 
 ## Assignment and execution boundaries

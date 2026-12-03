@@ -4,6 +4,7 @@ description: "Use to write or change the pure domain of a cadenway-storage-servi
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries

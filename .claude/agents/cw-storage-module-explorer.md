@@ -4,6 +4,7 @@ description: "Use to understand an existing storage-service module before changi
 tools: Skill, Read, Grep, Glob, Bash
 model: sonnet
 effort: medium
+color: cyan
 ---
 
 ## Assignment and execution boundaries
