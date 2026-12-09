@@ -455,7 +455,7 @@ describe('S3AttachmentObjectStore', () => {
     },
     {
       name: 'recognizes a Unicode log declared as plain text',
-      prefix: Buffer.from('10:00 Atelier Nord — Export terminé\r\n'),
+      prefix: Buffer.from('10:00 Atelier Nord — Export finished by André\r\n'),
       remaining: 0,
       contentType: 'TEXT/PLAIN',
       verifiedContentType: 'text/plain',
@@ -598,7 +598,7 @@ describe('S3AttachmentObjectStore', () => {
     const { handle, store } = fixture();
     const signed = await store.signDownload({
       objectKey: CANDIDATE,
-      fileName: 'résumé "équipe".png',
+      fileName: 'café "über".png',
     });
     const url = new URL(signed.url);
     expect(url.origin).toBe('https://files.example.test');
@@ -607,7 +607,7 @@ describe('S3AttachmentObjectStore', () => {
     expect(url.searchParams.get('response-content-type')).toBe('application/octet-stream');
     expect(url.searchParams.get('response-cache-control')).toBe('private, no-store');
     expect(url.searchParams.get('response-content-disposition')).toBe(
-      'attachment; filename="r_sum_ __quipe_.png"; filename*=UTF-8\'\'r%C3%A9sum%C3%A9%20%22%C3%A9quipe%22.png',
+      'attachment; filename="caf_ __ber_.png"; filename*=UTF-8\'\'caf%C3%A9%20%22%C3%BCber%22.png',
     );
     expect(signed.expiresAt).toBe('2026-11-20T14:05:00.000Z');
     expect(handle).not.toHaveBeenCalled();

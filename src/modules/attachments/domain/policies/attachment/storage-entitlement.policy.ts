@@ -14,8 +14,8 @@ export const freeStorageEntitlement: StorageEntitlement = {
 
 /**
  * The current Free allowance of a committed Free snapshot: ten seats and 5,000,000,000 bytes
- * (`asyncapi/billing-service.yaml`, `subscription.changed.v1`: "Jusqu'à 10 membres", "5 Go de
- * stockage").
+ * (`asyncapi/billing-service.yaml`, `subscription.changed.v1`: "Up to 10 members", "5 GB of
+ * storage").
  */
 export const currentFreeAllowance = { seatLimit: 10, limitBytes: 5_000_000_000n } as const;
 
